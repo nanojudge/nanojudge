@@ -155,8 +155,12 @@ This repo is a Cargo workspace with three crates:
 | Crate | What it does |
 |---|---|
 | `nanojudge-core` | Pure-computation ranking engine. No IO — just math. Use this as a Rust dependency. |
-| `nanojudge-cli` | Command-line tool that wires the engine to an OpenAI-compatible API. |
+| `nanojudge-cli` | CLI and Rust library (`nanojudge_cli`) that wires the engine to OpenAI-compatible APIs. |
 | `nanojudge-bench` | Synthetic benchmark harness that measures ranking accuracy against known ground truth. |
+
+## Using as a Rust library
+
+`nanojudge-cli` is also exposed as a Rust library (`nanojudge_cli`), so you can run rankings, score saved judgements, benchmark, or probe directly in-process without shelling out to the CLI, reading `stdin`, or writing a config file. All public entrypoints and in-memory request types are re-exported from [`nanojudge-cli/src/lib.rs`](nanojudge-cli/src/lib.rs). For just the Bradley-Terry scoring and adaptive pairing engine with no HTTP/LLM code, use [`nanojudge-core`](nanojudge-core/src/lib.rs) directly.
 
 ## The bigger picture
 
