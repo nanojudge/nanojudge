@@ -177,8 +177,8 @@ pub struct BenchmarkRequest {
     pub num_pairs: usize,
     /// Skip endpoint probing before running the benchmark.
     pub skip_probe: bool,
-    /// Optional directory to write detailed `benchmark_<timestamp>.log` files
-    /// into. Defaults to `None` (no log file written).
+    /// Optional directory to write detailed `benchmark_<judge>_<timestamp>.log`
+    /// files into. Defaults to `None` (no log file written).
     pub log_dir: Option<PathBuf>,
     /// Optional JSONL file used to cache and record endpoint probes when
     /// `skip_probe` is `false` (pass `Some(probe::probes_path()?)` for the CLI
@@ -375,6 +375,79 @@ async fn run_resolved(
     }
 
     Ok(reports)
+}
+
+/// Turn a judge display name into a filesystem-safe filename component.
+/// Keeps ASCII alphanumerics and `_`, collapses any other run into a single
+/// `-`, and trims leading/trailing `-`/`_`. Slugs longer than 150 chars are
+/// truncated with an 8-hex-char hash suffix of the full name so arbitrarily
+/// long names that share a prefix still stay distinct.
+fn sanitize_filename_slug(name: &str) -> String {
+    const MAX_LEN: usize = 150;
+    const HASH_SUFFIX_LEN: usize = 9; // "-" + 8 hex chars
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch);
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches(['-', '_']);
+    if trimmed.len() <= MAX_LEN {
+        return trimmed.to_string();
+    }
+    let prefix = trimmed[..MAX_LEN - HASH_SUFFIX_LEN].trim_end_matches(['-', '_']);
+    let hash = nanojudge_core::prompt_hash(name) as u32;
+    format!("{prefix}-{hash:08x}")
+}
+
+/// Create a new benchmark log file in `dir` without ever overwriting an
+/// existing file. Includes a sanitized judge slug in the filename and appends
+/// `_2`, `_3`, ... if a file with the same name already exists.
+fn create_unique_log_file(
+    dir: &Path,
+    display_name: &str,
+    timestamp: &str,
+) -> crate::Result<(std::fs::File, PathBuf)> {
+    let slug = sanitize_filename_slug(display_name);
+    let stem = if slug.is_empty() {
+        format!("benchmark_{timestamp}")
+    } else {
+        format!("benchmark_{slug}_{timestamp}")
+    };
+    let use_bare = dir == Path::new(".") || dir.as_os_str().is_empty();
+
+    for attempt in 1usize.. {
+        let bare_name = if attempt == 1 {
+            format!("{stem}.log")
+        } else {
+            format!("{stem}_{attempt}.log")
+        };
+        let path = if use_bare {
+            PathBuf::from(&bare_name)
+        } else {
+            dir.join(&bare_name)
+        };
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => return Ok((file, path)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(Error::Io(format!(
+                    "Failed to create log file {}: {e}",
+                    path.display()
+                )));
+            }
+        }
+    }
+    unreachable!("usize attempt loop exhausted")
 }
 
 /// Run the benchmark for a single judge.
@@ -660,17 +733,9 @@ pub async fn run_benchmark(
             format!("{:04}-{:02}-{:02}_{:02}{:02}{:02}", y, mo, d, h, m, s)
         };
 
-        let bare_name = format!("benchmark_{}.log", timestamp);
-        let log_path = if dir == Path::new(".") || dir.as_os_str().is_empty() {
-            PathBuf::from(&bare_name)
-        } else {
-            dir.join(&bare_name)
-        };
+        let (mut file, log_path) = create_unique_log_file(dir, display_name, &timestamp)?;
         let log_display = log_path.display().to_string();
         let verdict_names = ["Option 1", "Option 2"];
-
-        let mut file = std::fs::File::create(&log_path)
-            .map_err(|e| Error::Io(format!("Failed to create log file {log_display}: {e}")))?;
 
         let write_err = |e: std::io::Error| Error::Io(format!("Failed to write log file {log_display}: {e}"));
         writeln!(file, "NanoJudge Benchmark Log").map_err(write_err)?;
@@ -801,6 +866,7 @@ mod tests {
             .unwrap();
         let log_file = reports[0].log_filename.as_deref().unwrap();
         assert!(Path::new(log_file).starts_with(dir.path()), "{log_file}");
+        assert!(log_file.contains("benchmark_mock-judge_"), "{log_file}");
         let content = std::fs::read_to_string(log_file).unwrap();
         assert!(content.contains("NanoJudge Benchmark Log"), "{content}");
 
@@ -814,5 +880,40 @@ mod tests {
         assert!(matches!(err, Error::Io(_)), "{err:?}");
 
         server.abort();
+    }
+
+    #[test]
+    fn test_sanitize_filename_slug() {
+        assert_eq!(sanitize_filename_slug("Qwen/Qwen3-4B-Instruct"), "Qwen-Qwen3-4B-Instruct");
+        assert_eq!(sanitize_filename_slug("gpt-4o (api.openai.com/v1)"), "gpt-4o-api-openai-com-v1");
+        assert_eq!(sanitize_filename_slug("___leading_and_trailing___"), "leading_and_trailing");
+        assert_eq!(sanitize_filename_slug("///...---"), "");
+        let long_a = format!("{} (http://host-a)", "a".repeat(160));
+        let long_b = format!("{} (http://host-b)", "a".repeat(160));
+        let slug_a = sanitize_filename_slug(&long_a);
+        let slug_b = sanitize_filename_slug(&long_b);
+        assert_eq!(slug_a.len(), 150);
+        assert_eq!(slug_b.len(), 150);
+        assert_ne!(slug_a, slug_b);
+    }
+
+    #[test]
+    fn test_create_unique_log_file_avoids_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let ts = "2026-11-29_190901";
+
+        let (mut f1, p1) = create_unique_log_file(dir.path(), "Qwen/Qwen3-4B", ts).unwrap();
+        writeln!(f1, "first").unwrap();
+        let (mut f2, p2) = create_unique_log_file(dir.path(), "Qwen/Qwen3-4B", ts).unwrap();
+        writeln!(f2, "second").unwrap();
+        let (mut f3, p3) = create_unique_log_file(dir.path(), "Qwen/Qwen3-4B", ts).unwrap();
+        writeln!(f3, "third").unwrap();
+
+        assert_eq!(p1.file_name().unwrap(), "benchmark_Qwen-Qwen3-4B_2026-11-29_190901.log");
+        assert_eq!(p2.file_name().unwrap(), "benchmark_Qwen-Qwen3-4B_2026-11-29_190901_2.log");
+        assert_eq!(p3.file_name().unwrap(), "benchmark_Qwen-Qwen3-4B_2026-11-29_190901_3.log");
+        assert_eq!(std::fs::read_to_string(&p1).unwrap(), "first\n");
+        assert_eq!(std::fs::read_to_string(&p2).unwrap(), "second\n");
+        assert_eq!(std::fs::read_to_string(&p3).unwrap(), "third\n");
     }
 }
