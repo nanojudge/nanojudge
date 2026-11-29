@@ -415,6 +415,20 @@ pub fn resolve_judges(
         ));
     }
 
+    // Temperature jitter diversifies analyses; without deliberation or
+    // reasoning there is no analysis to diversify, so disable it and warn.
+    if !deliberation_enabled {
+        for judge in &mut judges {
+            if judge.reasoning_effort.as_deref() == Some("none") && judge.temperature_jitter > 0.0 {
+                reporter.line(&format!(
+                    "Warning: {}: temperature_jitter is ignored when both deliberation and reasoning are disabled",
+                    judge.display_name,
+                ));
+                judge.temperature_jitter = 0.0;
+            }
+        }
+    }
+
     Ok(judges)
 }
 
@@ -1171,5 +1185,43 @@ mod tests {
             .unwrap();
         assert!(matches!(err, Error::Config(_)), "{err:?}");
         assert!(err.to_string().contains("endpoint cannot be empty"), "{err}");
+    }
+
+    #[test]
+    fn test_temperature_jitter_ignored_without_deliberation_and_reasoning() {
+        struct Capture(std::sync::Mutex<Vec<String>>);
+        impl Reporter for Capture {
+            fn line(&self, msg: &str) {
+                self.0.lock().unwrap().push(msg.to_string());
+            }
+            fn raw(&self, text: &str) {
+                self.0.lock().unwrap().push(text.to_string());
+            }
+        }
+
+        let cli = ConfigArgs::default();
+        let mut cfg = one_judge_config();
+        cfg.judge.as_mut().unwrap()[0].temperature_jitter = Some(0.1);
+        cfg.judge.as_mut().unwrap()[0].reasoning_effort = Some("none".into());
+
+        // Verdict-only (deliberation off + reasoning off): jitter is zeroed and warned.
+        let cap = Capture(std::sync::Mutex::new(Vec::new()));
+        let judges = resolve_judges(&cli, &cfg, None, false, 2, &cap).unwrap();
+        assert_eq!(judges[0].temperature_jitter, 0.0);
+        let lines = cap.0.lock().unwrap();
+        assert!(lines.iter().any(|l| l.contains("temperature_jitter is ignored")), "{lines:?}");
+
+        // Deliberation on: jitter is preserved without warning.
+        let cap = Capture(std::sync::Mutex::new(Vec::new()));
+        let judges = resolve_judges(&cli, &cfg, None, true, 2, &cap).unwrap();
+        assert_eq!(judges[0].temperature_jitter, 0.1);
+        assert!(cap.0.lock().unwrap().is_empty());
+
+        // Deliberation off, reasoning on: jitter is preserved without warning.
+        cfg.judge.as_mut().unwrap()[0].reasoning_effort = None;
+        let cap = Capture(std::sync::Mutex::new(Vec::new()));
+        let judges = resolve_judges(&cli, &cfg, None, false, 2, &cap).unwrap();
+        assert_eq!(judges[0].temperature_jitter, 0.1);
+        assert!(cap.0.lock().unwrap().is_empty());
     }
 }

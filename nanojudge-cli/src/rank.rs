@@ -738,7 +738,6 @@ async fn setup_run(
             model: j.model.clone(),
             api_key: j.api_key.clone(),
             temperature: j.temperature,
-            temperature_jitter: j.temperature_jitter,
             presence_penalty: j.presence_penalty,
             top_p: j.top_p,
             logprobs: j.logprobs,
@@ -1553,8 +1552,8 @@ async fn run_pairwise_judgements(
 
         let precomputed_temperatures: Vec<f64> = pairs.iter().enumerate().map(|(pair_idx, _)| {
             let judge_idx = pair_assignments[pair_idx];
-            let base = judge_llm_configs[judge_idx].temperature;
-            let jitter = judge_llm_configs[judge_idx].temperature_jitter;
+            let base = judges[judge_idx].temperature;
+            let jitter = judges[judge_idx].temperature_jitter;
             crate::llm::jittered_temperature(base, jitter, &mut jitter_rng)
         }).collect();
 
@@ -1565,7 +1564,6 @@ async fn run_pairwise_judgements(
             let base_config = &judge_llm_configs[judge_idx];
             let llm_config = Arc::new(LlmConfig {
                 temperature: precomputed_temperatures[pair_idx],
-                temperature_jitter: 0.0,
                 endpoint: base_config.endpoint.clone(),
                 model: base_config.model.clone(),
                 api_key: base_config.api_key.clone(),
@@ -1999,8 +1997,8 @@ async fn run_lineup_judgements(
 
         let precomputed_temperatures: Vec<f64> = (0..lineups.len()).map(|idx| {
             let judge_idx = judge_assignments[idx];
-            let base = judge_llm_configs[judge_idx].temperature;
-            let jitter = judge_llm_configs[judge_idx].temperature_jitter;
+            let base = judges[judge_idx].temperature;
+            let jitter = judges[judge_idx].temperature_jitter;
             crate::llm::jittered_temperature(base, jitter, &mut jitter_rng)
         }).collect();
 
@@ -2018,7 +2016,6 @@ async fn run_lineup_judgements(
             let base_config = &judge_llm_configs[judge_idx];
             let llm_config = Arc::new(LlmConfig {
                 temperature: precomputed_temperatures[lineup_idx],
-                temperature_jitter: 0.0,
                 endpoint: base_config.endpoint.clone(),
                 model: base_config.model.clone(),
                 api_key: base_config.api_key.clone(),

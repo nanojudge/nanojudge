@@ -95,9 +95,6 @@ pub struct LlmConfig {
     pub model: String,
     pub api_key: Option<String>,
     pub temperature: f64,
-    /// Standard deviation of temperature jitter. 0.0 = no jitter (default).
-    /// Uses N(1.0, jitter) multiplier clamped to [0.8, 1.2].
-    pub temperature_jitter: f64,
     /// Presence penalty: penalizes repeated tokens. Only sent if Some.
     pub presence_penalty: Option<f64>,
     /// Top-p (nucleus sampling). Only sent if Some.

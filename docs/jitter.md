@@ -10,6 +10,8 @@ The goal is stylistic variety in the judge's analyses. We genuinely want a broad
 
 It is meant to be used in conjunction with multiple judges, not as a replacement for them. Multiple judges give genuinely different perspectives (different models, different priors); jitter gives one judge a spread of stylistic takes. The two complement each other.
 
+Since jitter exists to vary the analysis, it applies only to judges that write one, through deliberation or reasoning. A verdict-only judge produces no analysis, so jitter has nothing to act on and is not applied.
+
 ## An analogy
 
 Imagine generating many 1000×1000 images where each pixel is a random RGB value drawn with mean `(128, 128, 128)` and a fixed standard deviation `(20, 20, 20)`. The pixels are random, but every image is drawn from the same distribution, so they all share a similar style — producing lots of them doesn't give much real variety.
