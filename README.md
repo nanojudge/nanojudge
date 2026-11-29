@@ -1,6 +1,6 @@
 # nanojudge
 
-NanoJudge quantifies the relative strengths of arbitrary items under a criterion you define, using LLMs as judges. Provide the criterion (e.g., "Which is healthier?") and your item list of any length (e.g., "eggs", "butter", "spinach", ...), and get a ranking with confidence intervals.
+NanoJudge quantifies the relative strengths of arbitrary items under a criterion you define, using LLMs as judges. Provide the criterion (e.g., "Which is healthier?") and your item list of any length (e.g., "eggs", "butter", "spinach", ...), and get a scored ranking.
 
 Instead of overwhelming an LLM with one massive prompt, NanoJudge breaks the task down into a large number of small prompts. Operating like an intelligent matchmaking league, it adaptively pits similarly strong items against each other as results come in, efficiently producing an accurate leaderboard. The resulting comparisons are combined using Bradley-Terry statistics into a transparent ranking.
 
@@ -20,9 +20,9 @@ Think of it as a tournament. Suppose you want to rank foods by "which is healthi
 
 3. **The matchups are chosen intelligently.** NanoJudge doesn't compare every pair blindly. It uses the results so far to decide what to ask next, choosing comparisons that maximise how much we learn from the outcome. By default it concentrates on the top of the list since that's usually what you care about, but you can switch it to spread attention evenly if the whole order matters.
 
-4. **Wins become a ranking.** All those individual verdicts are combined into one ranking using Bradley-Terry statistics, the model behind the Elo ratings used in chess. It comes with confidence intervals showing how sure it is about each position. Keep winning and you rise; keep losing and you fall to the bottom.
+4. **Wins become a ranking.** All those individual verdicts are combined into one scored ranking using Bradley-Terry statistics, the model behind the Elo ratings used in chess. Keep winning and you rise; keep losing and you fall to the bottom.
 
-5. **Bias is handled.** LLMs tend to favour whichever option they see first. NanoJudge measures positional bias across the whole run and corrects for it automatically.
+5. **Positional bias is handled.** LLMs tend to favour whichever option they see first. NanoJudge measures positional bias across the whole run and corrects for it automatically.
 
 ## Install
 
@@ -118,6 +118,8 @@ Output with criterion "Which fruit is healthier?":
 19 | coconut       | -4.2377 |      -4.77 |       -3.73 |    14
 20 | starfruit     | -4.4602 |      -5.00 |       -3.85 |    13
 ```
+
+The `95% CI` columns show the uncertainty in each fitted score given the comparisons collected so far from the judge panel (in top-heavy runs, the default, NanoJudge also uses this uncertainty internally to choose matchups).
 
 Add `--output-format json` for machine-readable output. Add `-v` for progress during execution.
 
