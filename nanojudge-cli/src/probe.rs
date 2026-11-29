@@ -3,7 +3,7 @@
 //! The raw data is kept so new findings can be worked out from old probes.
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use reqwest::Client;
@@ -55,6 +55,10 @@ pub struct ProbeRequest {
     /// Fallback bearer token for judges without `api_key` or `api_key_env`
     /// (falls back to `OPENAI_API_KEY` if unset).
     pub api_key: Option<String>,
+    /// Optional JSONL file path to append probe records to (pass
+    /// `Some(probe::probes_path()?)` for the CLI default location). Defaults to
+    /// `None` (no disk writes).
+    pub records_path: Option<PathBuf>,
 }
 
 /// Result of probing a single configured judge.
@@ -76,7 +80,8 @@ pub async fn run(args: ProbeArgs, reporter: &dyn Reporter) -> crate::Result<Vec<
         resolved.lineup_size,
         reporter,
     )?;
-    run_judges(&judges, reporter).await
+    let path = probes_path()?;
+    run_judges(&judges, Some(&path), reporter).await
 }
 
 /// Programmatic equivalent of [`run`].
@@ -97,22 +102,26 @@ pub async fn run_request(
         resolved.lineup_size,
         reporter,
     )?;
-    run_judges(&judges, reporter).await
+    run_judges(&judges, req.records_path.as_deref(), reporter).await
 }
 
 async fn run_judges(
     judges: &[ResolvedJudge],
+    records_path: Option<&Path>,
     reporter: &dyn Reporter,
 ) -> crate::Result<Vec<JudgeProbeResult>> {
-    let path = probes_path()?;
-    reporter.line(&format!("Probe records: {}", path.display()));
+    if let Some(path) = records_path {
+        reporter.line(&format!("Probe records: {}", path.display()));
+    }
 
     let client = Client::new();
     let mut results = Vec::with_capacity(judges.len());
     for judge in judges {
         reporter.line(&format!("Probing {}", judge.display_name));
         let record = probe_judge(&client, judge, reporter).await?;
-        append_record(&path, &record)?;
+        if let Some(path) = records_path {
+            append_record(path, &record)?;
+        }
         let problems = judge_problems(judge, &record["findings"]);
         if problems.is_empty() {
             reporter.line("  OK: runs can use this judge");
@@ -135,6 +144,10 @@ async fn run_judges(
 /// listing every problem, if a judge's probe failed or shows its settings
 /// aren't honoured.
 ///
+/// When `records_path` is `Some(path)`, prior probe records are read from and
+/// new ones appended to `path`. When `None`, every judge is probed in memory
+/// with no disk reads or writes.
+///
 /// A probe belongs to a judge when the URL, model, `logprobs`,
 /// `reasoning_effort`, `chat_template_kwargs` and `provider` match, and it's
 /// in the current format. Other settings don't change what the probe tests,
@@ -142,36 +155,44 @@ async fn run_judges(
 /// or larger `max_tokens` (see `reprobe_reason`).
 pub async fn check_judges<'a>(
     judges: impl IntoIterator<Item = &'a ResolvedJudge>,
+    records_path: Option<&Path>,
     reporter: &dyn Reporter,
 ) -> crate::Result<()> {
-    let path = probes_path()?;
-    let records = read_records(&path)?;
+    let records = match records_path {
+        Some(path) => read_records(path)?,
+        None => Vec::new(),
+    };
     let client = Client::new();
 
     let mut problems = Vec::new();
     for judge in judges {
-        let latest = latest_record(&records, judge);
-        let record = match latest {
-            Some(record) if reprobe_reason(record, judge).is_none() => record.clone(),
-            Some(record) => {
-                let reason = reprobe_reason(record, judge).expect("checked above");
-                reporter.line(&format!(
-                    "The last probe of {} failed under {reason}. Probing it again; records: {}",
-                    judge.display_name, path.display()
-                ));
-                let record = probe_judge(&client, judge, reporter).await?;
-                append_record(&path, &record)?;
-                record
+        let record = if let Some(path) = records_path {
+            let latest = latest_record(&records, judge);
+            match latest {
+                Some(record) if reprobe_reason(record, judge).is_none() => record.clone(),
+                Some(record) => {
+                    let reason = reprobe_reason(record, judge).expect("checked above");
+                    reporter.line(&format!(
+                        "The last probe of {} failed under {reason}. Probing it again; records: {}",
+                        judge.display_name, path.display()
+                    ));
+                    let record = probe_judge(&client, judge, reporter).await?;
+                    append_record(path, &record)?;
+                    record
+                }
+                None => {
+                    reporter.line(&format!(
+                        "No probe of {} yet. Probing it now; records: {}",
+                        judge.display_name, path.display()
+                    ));
+                    let record = probe_judge(&client, judge, reporter).await?;
+                    append_record(path, &record)?;
+                    record
+                }
             }
-            None => {
-                reporter.line(&format!(
-                    "No probe of {} yet. Probing it now; records: {}",
-                    judge.display_name, path.display()
-                ));
-                let record = probe_judge(&client, judge, reporter).await?;
-                append_record(&path, &record)?;
-                record
-            }
+        } else {
+            reporter.line(&format!("Probing {}", judge.display_name));
+            probe_judge(&client, judge, reporter).await?
         };
         for p in judge_problems(judge, &record["findings"]) {
             problems.push(format!("{}: {p}", judge.display_name));
@@ -179,10 +200,16 @@ pub async fn check_judges<'a>(
     }
 
     if !problems.is_empty() {
+        let detail = match records_path {
+            Some(path) => format!(
+                "Change the judge settings, or fix the endpoint and run `nanojudge probe` to probe it again. Probe records: {}",
+                path.display()
+            ),
+            None => "Change the judge settings, or fix the endpoint and try again.".to_string(),
+        };
         return Err(Error::Probe(format!(
-            "the endpoint probe rules out these judges:\n  {}\nChange the judge settings, or fix the endpoint and run `nanojudge probe` to probe it again. Probe records: {}",
+            "the endpoint probe rules out these judges:\n  {}\n{detail}",
             problems.join("\n  "),
-            path.display()
         )));
     }
     Ok(())
@@ -190,7 +217,7 @@ pub async fn check_judges<'a>(
 
 /// All probe records in the file, oldest first. Empty if the file doesn't
 /// exist yet.
-fn read_records(path: &PathBuf) -> crate::Result<Vec<Value>> {
+fn read_records(path: &Path) -> crate::Result<Vec<Value>> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -524,8 +551,10 @@ fn unix_ms() -> crate::Result<u64> {
 }
 
 /// Append one record as a single line, in a single write.
-fn append_record(path: &PathBuf, record: &Value) -> crate::Result<()> {
-    if let Some(dir) = path.parent() {
+fn append_record(path: &Path, record: &Value) -> crate::Result<()> {
+    if let Some(dir) = path.parent()
+        && !dir.as_os_str().is_empty()
+    {
         std::fs::create_dir_all(dir)
             .map_err(|e| Error::Io(format!("could not create {}: {e}", dir.display())))?;
     }
@@ -821,5 +850,83 @@ mod tests {
         assert_eq!(max_tokens_respected(&with_usage(9), 8), Some(false));
         assert_eq!(max_tokens_respected(&reply(json!({"content": "935"}), None), 16), None);
         assert_eq!(max_tokens_respected(&json!({"error": {"message": "nope"}}), 16), None);
+    }
+
+    #[tokio::test]
+    async fn test_probe_run_request_records_path_none_and_some() {
+        use crate::report::SilentReporter;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let _ = stream.read(&mut buf).await;
+                    let body = json!({
+                        "choices": [{"message": {"content": "218263\n218263"}, "finish_reason": "length"}],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 16}
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let make_req = |records_path: Option<PathBuf>| ProbeRequest {
+            config: config::NanojudgeConfig {
+                logprobs: Some(false),
+                deliberation_enabled: Some(false),
+                judge: Some(vec![config::JudgeConfig {
+                    endpoint: format!("http://127.0.0.1:{port}"),
+                    model: "mock-judge".into(),
+                    temperature: Some(0.0),
+                    reasoning_effort: Some("none".into()),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+            records_path,
+            ..Default::default()
+        };
+
+        // Default (records_path: None) probes in memory without writing to disk.
+        let results = run_request(make_req(None), &SilentReporter).await.unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].display_name, "mock-judge");
+        assert!(results[0].problems.is_empty(), "{:?}", results[0].problems);
+
+        // records_path: Some(path) writes a JSONL probe record to that file.
+        let dir = tempfile::tempdir().unwrap();
+        let out_path = dir.path().join("custom").join("probes.jsonl");
+        let results = run_request(make_req(Some(out_path.clone())), &SilentReporter)
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 1);
+        let saved = std::fs::read_to_string(&out_path).unwrap();
+        let parsed: Value = serde_json::from_str(saved.trim()).unwrap();
+        assert_eq!(parsed["model"], "mock-judge");
+
+        // check_judges with records_path: None probes in memory without disk IO.
+        let mut ok_judge = judge(Some("none"), false);
+        ok_judge.endpoint = format!("http://127.0.0.1:{port}");
+        ok_judge.model = "mock-judge".into();
+        check_judges([&ok_judge], None, &SilentReporter).await.unwrap();
+
+        let mut bad_judge = judge(Some("none"), true);
+        bad_judge.endpoint = format!("http://127.0.0.1:{port}");
+        bad_judge.model = "mock-judge".into();
+        let err = check_judges([&bad_judge], None, &SilentReporter).await.unwrap_err();
+        assert!(matches!(err, Error::Probe(_)), "{err:?}");
+        assert!(!err.to_string().contains("Probe records:"), "{err}");
+
+        server.abort();
     }
 }

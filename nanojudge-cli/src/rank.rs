@@ -653,6 +653,7 @@ struct SetupInputs {
     criteria: Vec<String>,
     load_judgements: Option<PathBuf>,
     skip_probe: bool,
+    probe_records_path: Option<PathBuf>,
 }
 
 /// Build the shared run state. All validation happens here, before any LLM
@@ -672,6 +673,7 @@ async fn setup_run(
         criteria,
         load_judgements,
         skip_probe,
+        probe_records_path,
     } = inputs;
     let logprobs_mode = judges[0].logprobs;
 
@@ -764,7 +766,12 @@ async fn setup_run(
 
     // Weight-0 judges only contribute prior data; they send no requests.
     if !skip_probe {
-        crate::probe::check_judges(judges.iter().filter(|j| j.weight > 0.0), reporter.as_ref()).await?;
+        crate::probe::check_judges(
+            judges.iter().filter(|j| j.weight > 0.0),
+            probe_records_path.as_deref(),
+            reporter.as_ref(),
+        )
+        .await?;
     }
 
     let client = Client::new();
@@ -1261,6 +1268,12 @@ pub struct RankRequest {
     pub load_judgements: Option<PathBuf>,
     /// Skip endpoint probing before sending ranking requests.
     pub skip_probe: bool,
+    /// Optional JSONL file used to cache and record endpoint probes when
+    /// `skip_probe` is `false` (pass `Some(probe::probes_path()?)` for the CLI
+    /// default location). Defaults to `None` (each call probes judges fresh in
+    /// memory with no disk reads or writes; pass a cache path or set
+    /// `skip_probe: true` to avoid re-probing across calls).
+    pub probe_records_path: Option<PathBuf>,
 }
 
 /// Validated, probed, and seeded run state ready to execute its refit loop.
@@ -1310,6 +1323,11 @@ pub async fn prepare(args: RankArgs, reporter: Arc<dyn Reporter>) -> crate::Resu
             .ok_or_else(|| Error::Config("Either --criterion or --criterion-file is required".into()))?;
         vec![criterion]
     };
+    let probe_records_path = if args.skip_probe {
+        None
+    } else {
+        Some(crate::probe::probes_path()?)
+    };
     let inputs = SetupInputs {
         judges,
         titles,
@@ -1317,6 +1335,7 @@ pub async fn prepare(args: RankArgs, reporter: Arc<dyn Reporter>) -> crate::Resu
         criteria,
         load_judgements: args.load_judgements,
         skip_probe: args.skip_probe,
+        probe_records_path,
     };
     let noun = judgement_noun(resolved.lineup_size);
     let setup = setup_run(inputs, &resolved, judgements_per_item, noun, reporter).await?;
@@ -1367,6 +1386,7 @@ pub async fn prepare_request(
         criteria,
         load_judgements: req.load_judgements,
         skip_probe: req.skip_probe,
+        probe_records_path: req.probe_records_path,
     };
     let noun = judgement_noun(resolved.lineup_size);
     let setup = setup_run(inputs, &resolved, judgements_per_item, noun, reporter).await?;

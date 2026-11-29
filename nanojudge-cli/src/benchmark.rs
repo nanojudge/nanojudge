@@ -19,6 +19,7 @@ use rand::seq::SliceRandom;
 use reqwest::Client;
 use serde::Deserialize;
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
@@ -74,7 +75,7 @@ pub struct BenchmarkReport {
     pub non_http_count: usize,
     pub avg_response_chars: f64,
     pub verdict_counts: [usize; 2],
-    pub log_filename: String,
+    pub log_filename: Option<String>,
 }
 
 /// Print a benchmark report to stdout.
@@ -157,8 +158,10 @@ pub fn print_report(report: &BenchmarkReport) {
         }
     }
 
-    println!();
-    println!("Detailed log written to: {}", report.log_filename);
+    if let Some(ref log_filename) = report.log_filename {
+        println!();
+        println!("Detailed log written to: {log_filename}");
+    }
 }
 
 /// Programmatic inputs for running the benchmark without CLI args or a config file.
@@ -174,6 +177,15 @@ pub struct BenchmarkRequest {
     pub num_pairs: usize,
     /// Skip endpoint probing before running the benchmark.
     pub skip_probe: bool,
+    /// Optional directory to write detailed `benchmark_<timestamp>.log` files
+    /// into. Defaults to `None` (no log file written).
+    pub log_dir: Option<PathBuf>,
+    /// Optional JSONL file used to cache and record endpoint probes when
+    /// `skip_probe` is `false` (pass `Some(probe::probes_path()?)` for the CLI
+    /// default location). Defaults to `None` (each call probes judges fresh in
+    /// memory with no disk reads or writes; pass a cache path or set
+    /// `skip_probe: true` to avoid re-probing across calls).
+    pub probe_records_path: Option<PathBuf>,
 }
 
 impl Default for BenchmarkRequest {
@@ -184,6 +196,8 @@ impl Default for BenchmarkRequest {
             prompt_template: None,
             num_pairs: DEFAULT_BENCHMARK_PAIRS,
             skip_probe: false,
+            log_dir: None,
+            probe_records_path: None,
         }
     }
 }
@@ -215,7 +229,24 @@ pub async fn run_with(
         resolved.lineup_size,
         reporter.as_ref(),
     )?;
-    run_resolved(&resolved, &judges, args.num_pairs, args.skip_probe, reporter, on_report).await
+    let probe_records_path = if args.skip_probe {
+        None
+    } else {
+        Some(probe::probes_path()?)
+    };
+    run_resolved(
+        &resolved,
+        &judges,
+        BenchmarkRunOptions {
+            num_pairs: args.num_pairs,
+            skip_probe: args.skip_probe,
+            log_dir: Some(Path::new(".")),
+            probe_records_path: probe_records_path.as_deref(),
+        },
+        reporter,
+        on_report,
+    )
+    .await
 }
 
 /// Programmatic equivalent of [`run`].
@@ -256,23 +287,52 @@ pub async fn run_request_with(
         resolved.lineup_size,
         reporter.as_ref(),
     )?;
-    run_resolved(&resolved, &judges, req.num_pairs, req.skip_probe, reporter, on_report).await
+    run_resolved(
+        &resolved,
+        &judges,
+        BenchmarkRunOptions {
+            num_pairs: req.num_pairs,
+            skip_probe: req.skip_probe,
+            log_dir: req.log_dir.as_deref(),
+            probe_records_path: req.probe_records_path.as_deref(),
+        },
+        reporter,
+        on_report,
+    )
+    .await
+}
+
+struct BenchmarkRunOptions<'a> {
+    num_pairs: usize,
+    skip_probe: bool,
+    log_dir: Option<&'a Path>,
+    probe_records_path: Option<&'a Path>,
 }
 
 async fn run_resolved(
     resolved: &ResolvedConfig,
     judges: &[ResolvedJudge],
-    num_pairs: usize,
-    skip_probe: bool,
+    opts: BenchmarkRunOptions<'_>,
     reporter: Arc<dyn Reporter>,
     mut on_report: impl FnMut(&BenchmarkReport),
 ) -> crate::Result<Vec<BenchmarkReport>> {
+    let BenchmarkRunOptions {
+        num_pairs,
+        skip_probe,
+        log_dir,
+        probe_records_path,
+    } = opts;
     if num_pairs == 0 {
         return Err(Error::Config("num-pairs must be at least 1".into()));
     }
+    if let Some(dir) = log_dir
+        && !dir.is_dir()
+    {
+        return Err(Error::Io(format!("Log directory does not exist: {}", dir.display())));
+    }
 
     if !skip_probe {
-        probe::check_judges(judges, reporter.as_ref()).await?;
+        probe::check_judges(judges, probe_records_path, reporter.as_ref()).await?;
     }
 
     let template = &resolved.prompt_template;
@@ -303,6 +363,7 @@ async fn run_resolved(
             judge.min_logprob_coverage,
             template,
             resolved.seed,
+            log_dir,
             reporter.clone(),
         )
         .await?;
@@ -327,6 +388,7 @@ pub async fn run_benchmark(
     min_logprob_coverage: f64,
     template: &str,
     run_seed: Option<u64>,
+    log_dir: Option<&Path>,
     reporter: Arc<dyn Reporter>,
 ) -> crate::Result<BenchmarkReport> {
     let questions: Vec<BenchmarkQuestion> = serde_json::from_str(BENCHMARK_QUESTIONS)
@@ -568,80 +630,91 @@ pub async fn run_benchmark(
         0.0
     };
 
-    // --- Write detailed log file ---
-    let timestamp = {
-        let secs = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map_err(|e| Error::Io(format!("system clock is before 1970: {e}")))?
-            .as_secs();
-        // Manual UTC formatting (avoids chrono dependency)
-        let s = secs % 60;
-        let m = (secs / 60) % 60;
-        let h = (secs / 3600) % 24;
-        let days = secs / 86400;
-        // Days since epoch to Y-M-D (simplified)
-        let mut y = 1970i64;
-        let mut remaining = days as i64;
-        loop {
-            let days_in_year = if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) { 366 } else { 365 };
-            if remaining < days_in_year { break; }
-            remaining -= days_in_year;
-            y += 1;
-        }
-        let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
-        let month_days = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-        let mut mo = 0;
-        for (i, &md) in month_days.iter().enumerate() {
-            if remaining < md as i64 { mo = i + 1; break; }
-            remaining -= md as i64;
-        }
-        let d = remaining + 1;
-        format!("{:04}-{:02}-{:02}_{:02}{:02}{:02}", y, mo, d, h, m, s)
-    };
+    // --- Write detailed log file (when requested) ---
+    let log_filename = if let Some(dir) = log_dir {
+        let timestamp = {
+            let secs = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_err(|e| Error::Io(format!("system clock is before 1970: {e}")))?
+                .as_secs();
+            // Manual UTC formatting (avoids chrono dependency)
+            let s = secs % 60;
+            let m = (secs / 60) % 60;
+            let h = (secs / 3600) % 24;
+            let days = secs / 86400;
+            // Days since epoch to Y-M-D (simplified)
+            let mut y = 1970i64;
+            let mut remaining = days as i64;
+            loop {
+                let days_in_year = if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) { 366 } else { 365 };
+                if remaining < days_in_year { break; }
+                remaining -= days_in_year;
+                y += 1;
+            }
+            let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+            let month_days = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+            let mut mo = 0;
+            for (i, &md) in month_days.iter().enumerate() {
+                if remaining < md as i64 { mo = i + 1; break; }
+                remaining -= md as i64;
+            }
+            let d = remaining + 1;
+            format!("{:04}-{:02}-{:02}_{:02}{:02}{:02}", y, mo, d, h, m, s)
+        };
 
-    let log_filename = format!("benchmark_{}.log", timestamp);
-    let verdict_names = ["Option 1", "Option 2"];
+        let bare_name = format!("benchmark_{}.log", timestamp);
+        let log_path = if dir == Path::new(".") || dir.as_os_str().is_empty() {
+            PathBuf::from(&bare_name)
+        } else {
+            dir.join(&bare_name)
+        };
+        let log_display = log_path.display().to_string();
+        let verdict_names = ["Option 1", "Option 2"];
 
-    let mut file = std::fs::File::create(&log_filename)
-        .map_err(|e| Error::Io(format!("Failed to create log file {log_filename}: {e}")))?;
+        let mut file = std::fs::File::create(&log_path)
+            .map_err(|e| Error::Io(format!("Failed to create log file {log_display}: {e}")))?;
 
-    let write_err = |e: std::io::Error| Error::Io(format!("Failed to write log file {log_filename}: {e}"));
-    writeln!(file, "NanoJudge Benchmark Log").map_err(write_err)?;
-    writeln!(file, "Generated: {} UTC", timestamp.replace('_', " ")).map_err(write_err)?;
-    writeln!(file, "Judge: {} | Endpoint: {} | Model: {}", display_name, llm_config.endpoint, llm_config.model).map_err(write_err)?;
-    writeln!(file, "Pairs: {} | Judgements: {} | Wall time: {:.1}s", num_pairs, total_judgements, wall_clock_secs).map_err(write_err)?;
-    writeln!(file, "Parse rate: {}/{} ({:.1}%)", parseable_count, non_http_count, parseable_count as f64 / non_http_count.max(1) as f64 * 100.0).map_err(write_err)?;
-    writeln!(file).map_err(write_err)?;
+        let write_err = |e: std::io::Error| Error::Io(format!("Failed to write log file {log_display}: {e}"));
+        writeln!(file, "NanoJudge Benchmark Log").map_err(write_err)?;
+        writeln!(file, "Generated: {} UTC", timestamp.replace('_', " ")).map_err(write_err)?;
+        writeln!(file, "Judge: {} | Endpoint: {} | Model: {}", display_name, llm_config.endpoint, llm_config.model).map_err(write_err)?;
+        writeln!(file, "Pairs: {} | Judgements: {} | Wall time: {:.1}s", num_pairs, total_judgements, wall_clock_secs).map_err(write_err)?;
+        writeln!(file, "Parse rate: {}/{} ({:.1}%)", parseable_count, non_http_count, parseable_count as f64 / non_http_count.max(1) as f64 * 100.0).map_err(write_err)?;
+        writeln!(file).map_err(write_err)?;
 
-    let mut judgement_num = 0usize;
-    for i in 0..num_pairs {
-        for (direction, results) in [("FORWARD", &forward_results), ("REVERSE", &reverse_results)] {
-            if let Some(ref result) = results[i] {
-                judgement_num += 1;
-                let status = if result.http_error {
-                    "HTTP ERROR".to_string()
-                } else if result.parseable {
-                    match result.verdict_option {
-                        Some(v) if v < 2 => format!("PARSED (Verdict: {})", verdict_names[v]),
-                        _ => "PARSED (logprob-derived)".to_string(),
-                    }
-                } else {
-                    "FAILED TO PARSE".to_string()
-                };
+        let mut judgement_num = 0usize;
+        for i in 0..num_pairs {
+            for (direction, results) in [("FORWARD", &forward_results), ("REVERSE", &reverse_results)] {
+                if let Some(ref result) = results[i] {
+                    judgement_num += 1;
+                    let status = if result.http_error {
+                        "HTTP ERROR".to_string()
+                    } else if result.parseable {
+                        match result.verdict_option {
+                            Some(v) if v < 2 => format!("PARSED (Verdict: {})", verdict_names[v]),
+                            _ => "PARSED (logprob-derived)".to_string(),
+                        }
+                    } else {
+                        "FAILED TO PARSE".to_string()
+                    };
 
-                writeln!(file, "{}", "=".repeat(80)).map_err(write_err)?;
-                writeln!(file, "#{} | Pair {} {} | {:.2}s | {}", judgement_num, i + 1, direction, result.latency_secs, status).map_err(write_err)?;
-                writeln!(file, "{}", "=".repeat(80)).map_err(write_err)?;
-                writeln!(file).map_err(write_err)?;
-                writeln!(file, "--- PROMPT ---").map_err(write_err)?;
-                writeln!(file, "{}", result.prompt_text).map_err(write_err)?;
-                writeln!(file).map_err(write_err)?;
-                writeln!(file, "--- RESPONSE ---").map_err(write_err)?;
-                writeln!(file, "{}", result.response_text).map_err(write_err)?;
-                writeln!(file).map_err(write_err)?;
+                    writeln!(file, "{}", "=".repeat(80)).map_err(write_err)?;
+                    writeln!(file, "#{} | Pair {} {} | {:.2}s | {}", judgement_num, i + 1, direction, result.latency_secs, status).map_err(write_err)?;
+                    writeln!(file, "{}", "=".repeat(80)).map_err(write_err)?;
+                    writeln!(file).map_err(write_err)?;
+                    writeln!(file, "--- PROMPT ---").map_err(write_err)?;
+                    writeln!(file, "{}", result.prompt_text).map_err(write_err)?;
+                    writeln!(file).map_err(write_err)?;
+                    writeln!(file, "--- RESPONSE ---").map_err(write_err)?;
+                    writeln!(file, "{}", result.response_text).map_err(write_err)?;
+                    writeln!(file).map_err(write_err)?;
+                }
             }
         }
-    }
+        Some(log_display)
+    } else {
+        None
+    };
 
     Ok(BenchmarkReport {
         display_name: display_name.to_string(),
@@ -662,4 +735,86 @@ pub async fn run_benchmark(
         verdict_counts,
         log_filename,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::report::SilentReporter;
+
+    #[tokio::test]
+    async fn test_benchmark_run_request_log_dir_none_some_and_missing() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let _ = stream.read(&mut buf).await;
+                    let body = serde_json::json!({
+                        "choices": [{"message": {"content": "Verdict: Option 1"}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 4}
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let make_req = |log_dir: Option<PathBuf>| BenchmarkRequest {
+            config: config::NanojudgeConfig {
+                logprobs: Some(false),
+                deliberation_enabled: Some(false),
+                judge: Some(vec![config::JudgeConfig {
+                    endpoint: format!("http://127.0.0.1:{port}"),
+                    model: "mock-judge".into(),
+                    temperature: Some(0.0),
+                    reasoning_effort: Some("none".into()),
+                    concurrency: Some(2),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+            num_pairs: 1,
+            skip_probe: true,
+            log_dir,
+            ..Default::default()
+        };
+
+        // Default (log_dir: None) writes no log file.
+        let reports = run_request(make_req(None), Arc::new(SilentReporter)).await.unwrap();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].total_judgements, 2);
+        assert_eq!(reports[0].parseable_count, 2);
+        assert_eq!(reports[0].log_filename, None);
+
+        // log_dir: Some(dir) writes the log file inside that directory.
+        let dir = tempfile::tempdir().unwrap();
+        let reports = run_request(make_req(Some(dir.path().to_path_buf())), Arc::new(SilentReporter))
+            .await
+            .unwrap();
+        let log_file = reports[0].log_filename.as_deref().unwrap();
+        assert!(Path::new(log_file).starts_with(dir.path()), "{log_file}");
+        let content = std::fs::read_to_string(log_file).unwrap();
+        assert!(content.contains("NanoJudge Benchmark Log"), "{content}");
+
+        // Nonexistent log_dir fails fast with Error::Io.
+        let err = run_request(
+            make_req(Some(PathBuf::from("/nonexistent-nanojudge-log-dir"))),
+            Arc::new(SilentReporter),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::Io(_)), "{err:?}");
+
+        server.abort();
+    }
 }
