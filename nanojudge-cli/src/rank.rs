@@ -428,6 +428,15 @@ fn assign_judgements_to_judges(
     assignments
 }
 
+struct SeedContext<'a> {
+    text_hashes: &'a [String],
+    lineup_size: usize,
+    run_judge_ids: &'a [u64],
+    run_logprobs_mode: bool,
+    per_judge_verdict_temperatures: &'a HashMap<String, f64>,
+    verbose: bool,
+}
+
 /// Load a previously saved judgements file and seed its edges into `engine`
 /// before any new judgements are collected. Enforces the load-time invariants
 /// (matching lineup size — via `load_edges` — plus matching logprobs mode and
@@ -440,14 +449,17 @@ fn assign_judgements_to_judges(
 fn seed_prior_edges(
     engine: &mut RankingEngine,
     path: &Path,
-    text_hashes: &[String],
-    lineup_size: usize,
-    run_judge_ids: &[u64],
-    run_logprobs_mode: bool,
-    per_judge_verdict_temperatures: &HashMap<String, f64>,
-    verbose: bool,
+    ctx: &SeedContext<'_>,
     reporter: &dyn Reporter,
 ) -> crate::Result<(usize, Vec<serde_json::Value>)> {
+    let SeedContext {
+        text_hashes,
+        lineup_size,
+        run_judge_ids,
+        run_logprobs_mode,
+        per_judge_verdict_temperatures,
+        verbose,
+    } = *ctx;
     let (mut edges, edge_judgements, _names, file_judge_ids, file_judge_display_names, _flag_keys,
          total_judgements, file_logprobs_mode, _temps, hash_keys, records) =
         crate::score::load_edges(path, None, per_judge_verdict_temperatures, Some(lineup_size), reporter)?;
@@ -869,17 +881,15 @@ async fn setup_run(
             .iter()
             .map(|j| (format!("{}@{}", j.model, j.endpoint), j.verdict_temperature))
             .collect();
-        let (loaded, records) = seed_prior_edges(
-            &mut engine,
-            load_path,
-            &text_hashes,
+        let seed_ctx = SeedContext {
+            text_hashes: &text_hashes,
             lineup_size,
-            &judge_ids,
-            logprobs_mode,
-            &per_judge_verdict_temps,
-            resolved.verbose,
-            reporter.as_ref(),
-        )?;
+            run_judge_ids: &judge_ids,
+            run_logprobs_mode: logprobs_mode,
+            per_judge_verdict_temperatures: &per_judge_verdict_temps,
+            verbose: resolved.verbose,
+        };
+        let (loaded, records) = seed_prior_edges(&mut engine, load_path, &seed_ctx, reporter.as_ref())?;
         let reuse = loaded_reuse_entries(records, &judges, resolved.deliberation_enabled, lineup_size, load_path)?;
         (Some(loaded), reuse)
     } else {
@@ -1323,9 +1333,13 @@ pub async fn prepare(args: RankArgs, reporter: Arc<dyn Reporter>) -> crate::Resu
     } else {
         let criterion = args
             .criterion
-            .clone()
-            .ok_or_else(|| Error::Config("Either --criterion or --criterion-file is required".into()))?;
-        vec![criterion]
+            .as_deref()
+            .ok_or_else(|| Error::Config("Either --criterion or --criterion-file is required".into()))?
+            .trim();
+        if criterion.is_empty() {
+            return Err(Error::Input("Criterion cannot be empty".into()));
+        }
+        vec![criterion.to_string()]
     };
     let probe_records_path = if args.skip_probe {
         None
@@ -2540,7 +2554,15 @@ mod tests {
         let mut temps = HashMap::new();
         temps.insert("m@http://e".to_string(), 1.0);
 
-        let (loaded, _) = seed_prior_edges(&mut engine, f.path(), &text_hashes, 2, &[judge_id], true, &temps, false, &SilentReporter).unwrap();
+        let ctx = SeedContext {
+            text_hashes: &text_hashes,
+            lineup_size: 2,
+            run_judge_ids: &[judge_id],
+            run_logprobs_mode: true,
+            per_judge_verdict_temperatures: &temps,
+            verbose: false,
+        };
+        let (loaded, _) = seed_prior_edges(&mut engine, f.path(), &ctx, &SilentReporter).unwrap();
 
         // Both records load; each pairwise record is one edge.
         assert_eq!(loaded, 2);
@@ -2565,7 +2587,15 @@ mod tests {
         let mut temps = HashMap::new();
         temps.insert("m@http://e".to_string(), 1.0);
 
-        let (loaded, _) = seed_prior_edges(&mut engine, f.path(), &text_hashes, 2, &[judge_id], true, &temps, false, &SilentReporter).unwrap();
+        let ctx = SeedContext {
+            text_hashes: &text_hashes,
+            lineup_size: 2,
+            run_judge_ids: &[judge_id],
+            run_logprobs_mode: true,
+            per_judge_verdict_temperatures: &temps,
+            verbose: false,
+        };
+        let (loaded, _) = seed_prior_edges(&mut engine, f.path(), &ctx, &SilentReporter).unwrap();
 
         // Only A>B survives; it remaps to (0, 1).
         assert_eq!(loaded, 1);
@@ -2595,7 +2625,15 @@ mod tests {
         let mut temps = HashMap::new();
         temps.insert("m@http://e".to_string(), 1.0);
 
-        let (loaded, _) = seed_prior_edges(&mut engine, f.path(), &text_hashes, 3, &[judge_id], true, &temps, false, &SilentReporter).unwrap();
+        let ctx = SeedContext {
+            text_hashes: &text_hashes,
+            lineup_size: 3,
+            run_judge_ids: &[judge_id],
+            run_logprobs_mode: true,
+            per_judge_verdict_temperatures: &temps,
+            verbose: false,
+        };
+        let (loaded, _) = seed_prior_edges(&mut engine, f.path(), &ctx, &SilentReporter).unwrap();
 
         assert_eq!(loaded, 2);
         assert_eq!(engine.completed_edges.len(), 4);
@@ -2893,7 +2931,15 @@ mod tests {
         let judge_id = nanojudge_core::judge_hash("http://e", "m");
         let mut temps = HashMap::new();
         temps.insert("m@http://e".to_string(), 1.0);
-        let err = seed_prior_edges(&mut engine, f.path(), &text_hashes, 2, &[judge_id], false, &temps, false, &SilentReporter).unwrap_err();
+        let ctx = SeedContext {
+            text_hashes: &text_hashes,
+            lineup_size: 2,
+            run_judge_ids: &[judge_id],
+            run_logprobs_mode: false,
+            per_judge_verdict_temperatures: &temps,
+            verbose: false,
+        };
+        let err = seed_prior_edges(&mut engine, f.path(), &ctx, &SilentReporter).unwrap_err();
         assert!(matches!(err, Error::Input(_)), "{err:?}");
         assert!(err.to_string().contains("logprobs mode"), "{err}");
     }
@@ -3216,5 +3262,40 @@ mod tests {
         let auths = seen_auth.lock().unwrap();
         assert!(!auths.is_empty());
         assert!(auths.iter().all(|h| h.contains("Bearer in-memory-secret")), "{auths:?}");
+    }
+
+    #[tokio::test]
+    async fn test_cli_blank_criterion_rejected() {
+        let mut cfg_file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(
+            cfg_file,
+            "logprobs = false\n\
+             deliberation_enabled = false\n\
+             judgements_per_item = 2\n\
+             \n\
+             [[judge]]\n\
+             endpoint = \"http://127.0.0.1:9\"\n\
+             model = \"unused-judge\"\n\
+             temperature = 0.0\n\
+             reasoning_effort = \"none\"\n"
+        )
+        .unwrap();
+
+        let args = <crate::args::Cli as clap::Parser>::parse_from([
+            "nanojudge",
+            "rank",
+            "--config", cfg_file.path().to_str().unwrap(),
+            "--criterion", "   ",
+            "--item", "alpha",
+            "--item", "beta",
+            "--skip-probe",
+        ]);
+        let crate::args::Commands::Rank(rank_args) = args.command else {
+            unreachable!();
+        };
+
+        let err = prepare(rank_args, Arc::new(SilentReporter)).await.err().unwrap();
+        assert!(matches!(err, Error::Input(_)), "{err:?}");
+        assert!(err.to_string().contains("Criterion cannot be empty"), "{err}");
     }
 }

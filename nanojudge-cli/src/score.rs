@@ -213,48 +213,67 @@ fn run_reader_named(
     })
 }
 
-fn resolve_edge_temperature(
-    judge_model: &str,
-    judge_endpoint: &str,
-    judge_id: u64,
-    per_judge: &HashMap<String, f64>,
+struct EdgeTempResolver<'a> {
+    per_judge: &'a HashMap<String, f64>,
     global: Option<f64>,
-    judge_deliberation_seen: &mut HashMap<u64, (bool, usize)>,
-    record: &serde_json::Value,
-    path: &Path,
-    line_num: usize,
-) -> crate::Result<f64> {
-    let judge_key = format!("{judge_model}@{judge_endpoint}");
-    if let Some(&t) = per_judge.get(&judge_key) {
-        return Ok(t);
-    }
-    if let Some(t) = global {
-        return Ok(t);
-    }
-    let deliberation = match record["deliberation"].as_bool() {
-        Some(b) => b,
-        None => {
-            return Err(Error::Input(format!(
-                "{}:{}: missing deliberation field (required to infer default verdict temperature; pass --verdict-temperature to set explicitly)",
-                path.display(), line_num
-            )));
+    deliberation_seen: HashMap<u64, (bool, usize)>,
+    path: &'a Path,
+}
+
+impl<'a> EdgeTempResolver<'a> {
+    fn new(
+        per_judge: &'a HashMap<String, f64>,
+        global: Option<f64>,
+        path: &'a Path,
+    ) -> Self {
+        Self {
+            per_judge,
+            global,
+            deliberation_seen: HashMap::new(),
+            path,
         }
-    };
-    if let Some(&(prev_deliberation, first_line)) = judge_deliberation_seen.get(&judge_id) {
-        if deliberation != prev_deliberation {
-            return Err(Error::Input(format!(
-                "{}:{}: judge {judge_model}@{judge_endpoint} has deliberation={deliberation}, but line {first_line} had deliberation={prev_deliberation}",
-                path.display(), line_num
-            )));
-        }
-    } else {
-        judge_deliberation_seen.insert(judge_id, (deliberation, line_num));
     }
-    Ok(if deliberation {
-        DEFAULT_VERDICT_TEMPERATURE_DELIBERATION
-    } else {
-        DEFAULT_VERDICT_TEMPERATURE_NO_DELIBERATION
-    })
+
+    fn resolve(
+        &mut self,
+        judge_model: &str,
+        judge_endpoint: &str,
+        judge_id: u64,
+        record: &serde_json::Value,
+        line_num: usize,
+    ) -> crate::Result<f64> {
+        let judge_key = format!("{judge_model}@{judge_endpoint}");
+        if let Some(&t) = self.per_judge.get(&judge_key) {
+            return Ok(t);
+        }
+        if let Some(t) = self.global {
+            return Ok(t);
+        }
+        let deliberation = match record["deliberation"].as_bool() {
+            Some(b) => b,
+            None => {
+                return Err(Error::Input(format!(
+                    "{}:{}: missing deliberation field (required to infer default verdict temperature; pass --verdict-temperature to set explicitly)",
+                    self.path.display(), line_num
+                )));
+            }
+        };
+        if let Some(&(prev_deliberation, first_line)) = self.deliberation_seen.get(&judge_id) {
+            if deliberation != prev_deliberation {
+                return Err(Error::Input(format!(
+                    "{}:{}: judge {judge_model}@{judge_endpoint} has deliberation={deliberation}, but line {first_line} had deliberation={prev_deliberation}",
+                    self.path.display(), line_num
+                )));
+            }
+        } else {
+            self.deliberation_seen.insert(judge_id, (deliberation, line_num));
+        }
+        Ok(if deliberation {
+            DEFAULT_VERDICT_TEMPERATURE_DELIBERATION
+        } else {
+            DEFAULT_VERDICT_TEMPERATURE_NO_DELIBERATION
+        })
+    }
 }
 
 /// Reject a file that mixes `logprobs: true` and `logprobs: false` records.
@@ -327,7 +346,11 @@ fn load_edges_from_reader(
     let mut judgement_records: Vec<serde_json::Value> = Vec::new();
     let mut total_judgements: usize = 0;
     let mut logprobs_mode: Option<(bool, usize)> = None;
-    let mut judge_deliberation_seen: HashMap<u64, (bool, usize)> = HashMap::new();
+    let mut temp_resolver = EdgeTempResolver::new(
+        per_judge_verdict_temperatures,
+        global_verdict_temperature,
+        path,
+    );
     let mut judge_temps_used: HashMap<u64, f64> = HashMap::new();
     let mut line_num: usize = 0;
 
@@ -448,11 +471,8 @@ fn load_edges_from_reader(
                 get_or_insert_item(&mut item_to_id, &mut item_names, &mut item_keys, key, name)
             }).collect();
 
-            let edge_temp = resolve_edge_temperature(
-                judge_model, judge_endpoint, judge_id,
-                per_judge_verdict_temperatures, global_verdict_temperature,
-                &mut judge_deliberation_seen,
-                &record, path, line_num,
+            let edge_temp = temp_resolver.resolve(
+                judge_model, judge_endpoint, judge_id, &record, line_num,
             )?;
             judge_temps_used.entry(judge_id).or_insert(edge_temp);
 
@@ -536,11 +556,8 @@ fn load_edges_from_reader(
             let id1 = get_or_insert_item(&mut item_to_id, &mut item_names, &mut item_keys, &key1, item1_name);
             let id2 = get_or_insert_item(&mut item_to_id, &mut item_names, &mut item_keys, &key2, item2_name);
 
-            let edge_temp = resolve_edge_temperature(
-                judge_model, judge_endpoint, judge_id,
-                per_judge_verdict_temperatures, global_verdict_temperature,
-                &mut judge_deliberation_seen,
-                &record, path, line_num,
+            let edge_temp = temp_resolver.resolve(
+                judge_model, judge_endpoint, judge_id, &record, line_num,
             )?;
             judge_temps_used.entry(judge_id).or_insert(edge_temp);
 
