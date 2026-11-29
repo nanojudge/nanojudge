@@ -2,7 +2,7 @@
 name = "nanojudge-cli"
 version = "3.0.0"
 edition = "2024"
-description = "CLI tool for ranking items using LLM two-item judgements"
+description = "CLI and library for ranking items using LLM judgements"
 license = "MIT"
 
 [[bin]]

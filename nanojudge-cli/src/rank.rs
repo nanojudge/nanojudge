@@ -1274,6 +1274,10 @@ pub struct RankRequest {
     /// memory with no disk reads or writes; pass a cache path or set
     /// `skip_probe: true` to avoid re-probing across calls).
     pub probe_records_path: Option<PathBuf>,
+    /// Record the interim ranking after every refit into
+    /// [`RankingOutput::interim_rankings`]. Forces an interim scoring pass
+    /// after each refit even for uniform runs. Defaults to `false`.
+    pub emit_interim_rankings: bool,
 }
 
 /// Validated, probed, and seeded run state ready to execute its refit loop.
@@ -1350,6 +1354,7 @@ pub async fn prepare_request(
 ) -> crate::Result<PreparedRun> {
     let cli = ConfigArgs {
         api_key: req.api_key,
+        emit_interim_rankings: Some(req.emit_interim_rankings),
         ..Default::default()
     };
     let resolved = resolve_config_with_template(
@@ -3193,6 +3198,7 @@ mod tests {
                 "$criterion\n[Option 1: $name1] $option1\n[Option 2: $name2] $option2\nVerdict: Option 1\nVerdict: Option 2".into()
             ),
             skip_probe: true,
+            emit_interim_rankings: true,
             ..Default::default()
         };
 
@@ -3204,6 +3210,9 @@ mod tests {
         assert_eq!(out.total_judgements, 2);
         let top_name = &out.item_names[out.scoring.rankings[0].item as usize];
         assert_eq!(top_name, "Best Doc");
+        let interim = out.interim_rankings.as_ref().expect("emit_interim_rankings was true");
+        assert!(!interim.is_empty());
+        assert_eq!(interim.last().unwrap().1[0], "Best Doc");
         let auths = seen_auth.lock().unwrap();
         assert!(!auths.is_empty());
         assert!(auths.iter().all(|h| h.contains("Bearer in-memory-secret")), "{auths:?}");
