@@ -515,8 +515,8 @@ pub async fn run_benchmark(
 
     let mut tasks: Vec<JudgementTask> = Vec::with_capacity(total_judgements);
     for (i, q) in selected.iter().enumerate() {
-        let forward_prompt = build_prompt(template, &q.question, &q.item1, &q.item2, "", "", &q.target_length);
-        let reverse_prompt = build_prompt(template, &q.question, &q.item2, &q.item1, "", "", &q.target_length);
+        let forward_prompt = build_prompt(template, &q.question, &q.item1, &q.item2, &q.item1, &q.item2, &q.target_length);
+        let reverse_prompt = build_prompt(template, &q.question, &q.item2, &q.item1, &q.item2, &q.item1, &q.target_length);
         tasks.push(JudgementTask { pair_index: i, is_forward: true, prompt: forward_prompt });
         tasks.push(JudgementTask { pair_index: i, is_forward: false, prompt: reverse_prompt });
     }
@@ -805,39 +805,45 @@ mod tests {
     use super::*;
     use crate::report::SilentReporter;
 
-    #[tokio::test]
-    async fn test_benchmark_run_request_log_dir_none_some_and_missing() {
+    async fn spawn_mock_judge(response_body: String) -> (String, tokio::task::JoinHandle<()>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
+        let endpoint = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
         let server = tokio::spawn(async move {
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                response_body.len(),
+                response_body
+            );
             while let Ok((mut stream, _)) = listener.accept().await {
+                let resp = resp.clone();
                 tokio::spawn(async move {
                     let mut buf = [0u8; 8192];
                     let _ = stream.read(&mut buf).await;
-                    let body = serde_json::json!({
-                        "choices": [{"message": {"content": "Verdict: Option 1"}, "finish_reason": "stop"}],
-                        "usage": {"prompt_tokens": 10, "completion_tokens": 4}
-                    })
-                    .to_string();
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    );
                     let _ = stream.write_all(resp.as_bytes()).await;
                 });
             }
         });
+        (endpoint, server)
+    }
 
-        let make_req = |log_dir: Option<PathBuf>| BenchmarkRequest {
+    fn mock_verdict_body() -> String {
+        serde_json::json!({
+            "choices": [{"message": {"content": "Verdict: Option 1"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 4}
+        })
+        .to_string()
+    }
+
+    fn mock_request(endpoint: &str, log_dir: Option<PathBuf>) -> BenchmarkRequest {
+        BenchmarkRequest {
             config: config::NanojudgeConfig {
                 logprobs: Some(false),
                 deliberation_enabled: Some(false),
                 judge: Some(vec![config::JudgeConfig {
-                    endpoint: format!("http://127.0.0.1:{port}"),
+                    endpoint: endpoint.to_string(),
                     model: "mock-judge".into(),
                     temperature: Some(0.0),
                     reasoning_effort: Some("none".into()),
@@ -850,10 +856,17 @@ mod tests {
             skip_probe: true,
             log_dir,
             ..Default::default()
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn test_benchmark_run_request_log_dir_none_some_and_missing() {
+        let (endpoint, server) = spawn_mock_judge(mock_verdict_body()).await;
 
         // Default (log_dir: None) writes no log file.
-        let reports = run_request(make_req(None), Arc::new(SilentReporter)).await.unwrap();
+        let reports = run_request(mock_request(&endpoint, None), Arc::new(SilentReporter))
+            .await
+            .unwrap();
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].total_judgements, 2);
         assert_eq!(reports[0].parseable_count, 2);
@@ -861,9 +874,12 @@ mod tests {
 
         // log_dir: Some(dir) writes the log file inside that directory.
         let dir = tempfile::tempdir().unwrap();
-        let reports = run_request(make_req(Some(dir.path().to_path_buf())), Arc::new(SilentReporter))
-            .await
-            .unwrap();
+        let reports = run_request(
+            mock_request(&endpoint, Some(dir.path().to_path_buf())),
+            Arc::new(SilentReporter),
+        )
+        .await
+        .unwrap();
         let log_file = reports[0].log_filename.as_deref().unwrap();
         assert!(Path::new(log_file).starts_with(dir.path()), "{log_file}");
         assert!(log_file.contains("benchmark_mock-judge_"), "{log_file}");
@@ -872,7 +888,7 @@ mod tests {
 
         // Nonexistent log_dir fails fast with Error::Io.
         let err = run_request(
-            make_req(Some(PathBuf::from("/nonexistent-nanojudge-log-dir"))),
+            mock_request(&endpoint, Some(PathBuf::from("/nonexistent-nanojudge-log-dir"))),
             Arc::new(SilentReporter),
         )
         .await
@@ -915,5 +931,58 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&p1).unwrap(), "first\n");
         assert_eq!(std::fs::read_to_string(&p2).unwrap(), "second\n");
         assert_eq!(std::fs::read_to_string(&p3).unwrap(), "third\n");
+    }
+
+    #[tokio::test]
+    async fn test_benchmark_populates_name1_and_name2_in_custom_template() {
+        let questions: Vec<BenchmarkQuestion> = serde_json::from_str(BENCHMARK_QUESTIONS).unwrap();
+        assert!(!questions.is_empty());
+        for q in &questions {
+            assert!(!q.item1.trim().is_empty());
+            assert!(!q.item2.trim().is_empty());
+            assert_ne!(q.item1.trim(), q.item2.trim());
+        }
+
+        let (endpoint, server) = spawn_mock_judge(mock_verdict_body()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut req = mock_request(&endpoint, Some(dir.path().to_path_buf()));
+        req.config.seed = Some(42);
+        req.prompt_template = Some(
+            "$criterion\nNAME1=$name1|OPT1=$option1\nNAME2=$name2|OPT2=$option2\nVerdict: Option 1\nVerdict: Option 2"
+                .into(),
+        );
+
+        let reports = run_request(req, Arc::new(SilentReporter)).await.unwrap();
+        server.abort();
+
+        let log_content = std::fs::read_to_string(reports[0].log_filename.as_deref().unwrap()).unwrap();
+        let name1_lines: Vec<(&str, &str)> = log_content
+            .lines()
+            .filter_map(|l| l.strip_prefix("NAME1=")?.split_once("|OPT1="))
+            .collect();
+        let name2_lines: Vec<(&str, &str)> = log_content
+            .lines()
+            .filter_map(|l| l.strip_prefix("NAME2=")?.split_once("|OPT2="))
+            .collect();
+
+        assert_eq!(name1_lines.len(), 2, "{log_content}");
+        assert_eq!(name2_lines.len(), 2, "{log_content}");
+
+        // Forward: NAME1 == OPT1 (item1), NAME2 == OPT2 (item2), both non-empty and distinct.
+        let (fwd_n1, fwd_o1) = name1_lines[0];
+        let (fwd_n2, fwd_o2) = name2_lines[0];
+        assert!(!fwd_n1.is_empty());
+        assert!(!fwd_n2.is_empty());
+        assert_eq!(fwd_n1, fwd_o1);
+        assert_eq!(fwd_n2, fwd_o2);
+        assert_ne!(fwd_n1, fwd_n2);
+
+        // Reverse: NAME1/NAME2 swap along with OPT1/OPT2.
+        let (rev_n1, rev_o1) = name1_lines[1];
+        let (rev_n2, rev_o2) = name2_lines[1];
+        assert_eq!(rev_n1, rev_o1);
+        assert_eq!(rev_n2, rev_o2);
+        assert_eq!(rev_n1, fwd_n2);
+        assert_eq!(rev_n2, fwd_n1);
     }
 }
