@@ -121,17 +121,30 @@ where
     }
 }
 
-fn abort_remaining<T>(handles: impl Iterator<Item = (tokio::task::JoinHandle<T>, usize, Slot)>) {
-    for (h, _, _) in handles {
-        h.abort();
+/// A `JoinHandle` that aborts its task if dropped before completion.
+///
+/// Storing these in a `Vec` preserves spawn-order collection while guaranteeing
+/// every uncollected task is aborted on early return, panic, or caller drop.
+struct AbortOnDropHandle<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDropHandle<T> {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
-fn propagate_join_error<T>(
-    join_err: tokio::task::JoinError,
-    remaining: impl Iterator<Item = (tokio::task::JoinHandle<T>, usize, Slot)>,
-) -> ! {
-    abort_remaining(remaining);
+impl<T> Future for AbortOnDropHandle<T> {
+    type Output = Result<T, tokio::task::JoinError>;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        std::pin::Pin::new(&mut self.0).poll(cx)
+    }
+}
+
+fn propagate_join_error(join_err: tokio::task::JoinError) -> ! {
     if join_err.is_panic() {
         std::panic::resume_unwind(join_err.into_panic());
     }
@@ -1583,18 +1596,15 @@ async fn run_pairwise_judgements(
                 (result, assigned_judge_id, judge_idx, std::time::Instant::now())
             });
 
-            handles.push((handle, judge_idx, slot));
+            handles.push((AbortOnDropHandle(handle), judge_idx, slot));
         }
 
         let mut refit_results: Vec<Edge> = Vec::new();
         let mut judge_last_finish: Vec<Option<std::time::Instant>> = vec![None; judges.len()];
         let mut judge_aborted: Vec<usize> = vec![0; judges.len()];
 
-        let mut handles_iter = handles.into_iter().enumerate();
-        while let Some((pair_result_idx, (handle, handle_judge_idx, slot))) = handles_iter.next() {
+        for (pair_result_idx, (handle, handle_judge_idx, slot)) in handles.into_iter().enumerate() {
             if let Some(msg) = fatal.get() {
-                handle.abort();
-                abort_remaining(handles_iter.map(|(_, item)| item));
                 return Err(Error::Endpoint(msg));
             }
             // Once cancelled, every uncollected request is aborted, including
@@ -1604,21 +1614,14 @@ async fn run_pairwise_judgements(
             // the fit. Dropping the whole tail keeps the collected set an
             // unbiased spawn-order prefix.
             if cancelled.load(Ordering::Relaxed) {
-                handle.abort();
                 judge_aborted[handle_judge_idx] += 1;
                 continue;
             }
             let cancelled_ref = &cancelled;
-            let abort_handle = handle.abort_handle();
             let result = tokio::select! {
                 r = handle => r,
-                msg = fatal.wait() => {
-                    abort_handle.abort();
-                    abort_remaining(handles_iter.map(|(_, item)| item));
-                    return Err(Error::Endpoint(msg));
-                }
+                msg = fatal.wait() => return Err(Error::Endpoint(msg)),
                 _ = async { while !cancelled_ref.load(Ordering::Relaxed) { tokio::time::sleep(std::time::Duration::from_millis(50)).await; } } => {
-                    abort_handle.abort();
                     judge_aborted[handle_judge_idx] += 1;
                     continue;
                 }
@@ -1684,10 +1687,7 @@ async fn run_pairwise_judgements(
                             if save_reasoning_text {
                                 line["reasoning"] = serde_json::json!(result.reasoning_text);
                             }
-                            if let Err(e) = writer.append(&line) {
-                                abort_remaining(handles_iter.map(|(_, item)| item));
-                                return Err(e);
-                            }
+                            writer.append(&line)?;
                         }
 
                         // The raw distribution is what went to the JSONL above;
@@ -1726,10 +1726,7 @@ async fn run_pairwise_judgements(
                             if let Some(ref usage) = result.usage {
                                 line["usage"] = usage.to_json();
                             }
-                            if let Err(e) = writer.append(&line) {
-                                abort_remaining(handles_iter.map(|(_, item)| item));
-                                return Err(e);
-                            }
+                            writer.append(&line)?;
                         }
                         if resolved.verbose {
                             if judges.len() > 1 {
@@ -1750,7 +1747,6 @@ async fn run_pairwise_judgements(
                     }
                 }
                 Ok((Err(JudgementError::Fatal(msg)), ..)) => {
-                    abort_remaining(handles_iter.map(|(_, item)| item));
                     return Err(Error::Endpoint(msg));
                 }
                 Ok((Err(JudgementError::Failed(e)), _judge_id, judge_idx, finished_at)) => {
@@ -1766,7 +1762,7 @@ async fn run_pairwise_judgements(
                         ));
                     }
                 }
-                Err(join_err) => propagate_join_error(join_err, handles_iter.map(|(_, item)| item)),
+                Err(join_err) => propagate_join_error(join_err),
             }
         }
 
@@ -2017,7 +2013,7 @@ async fn run_lineup_judgements(
                 }
                 (result, assigned_judge_id, judge_idx, std::time::Instant::now())
             });
-            handles.push((handle, judge_idx, slot));
+            handles.push((AbortOnDropHandle(handle), judge_idx, slot));
         }
 
         let mut refit_results: Vec<Edge> = Vec::new();
@@ -2025,11 +2021,8 @@ async fn run_lineup_judgements(
         let mut judge_last_finish: Vec<Option<std::time::Instant>> = vec![None; judges.len()];
         let mut judge_aborted: Vec<usize> = vec![0; judges.len()];
 
-        let mut handles_iter = handles.into_iter().enumerate();
-        while let Some((lineup_result_idx, (handle, handle_judge_idx, slot))) = handles_iter.next() {
+        for (lineup_result_idx, (handle, handle_judge_idx, slot)) in handles.into_iter().enumerate() {
             if let Some(msg) = fatal.get() {
-                handle.abort();
-                abort_remaining(handles_iter.map(|(_, item)| item));
                 return Err(Error::Endpoint(msg));
             }
             // Once cancelled, every uncollected request is aborted, including
@@ -2039,21 +2032,14 @@ async fn run_lineup_judgements(
             // the fit. Dropping the whole tail keeps the collected set an
             // unbiased spawn-order prefix.
             if cancelled.load(Ordering::Relaxed) {
-                handle.abort();
                 judge_aborted[handle_judge_idx] += 1;
                 continue;
             }
             let cancelled_ref = &cancelled;
-            let abort_handle = handle.abort_handle();
             let result = tokio::select! {
                 r = handle => r,
-                msg = fatal.wait() => {
-                    abort_handle.abort();
-                    abort_remaining(handles_iter.map(|(_, item)| item));
-                    return Err(Error::Endpoint(msg));
-                }
+                msg = fatal.wait() => return Err(Error::Endpoint(msg)),
                 _ = async { while !cancelled_ref.load(Ordering::Relaxed) { tokio::time::sleep(std::time::Duration::from_millis(50)).await; } } => {
-                    abort_handle.abort();
                     judge_aborted[handle_judge_idx] += 1;
                     continue;
                 }
@@ -2125,10 +2111,7 @@ async fn run_lineup_judgements(
                             if save_reasoning_text {
                                 line["reasoning"] = serde_json::json!(tw.reasoning_text);
                             }
-                            if let Err(e) = writer.append(&line) {
-                                abort_remaining(handles_iter.map(|(_, item)| item));
-                                return Err(e);
-                            }
+                            writer.append(&line)?;
                         }
 
                         // Decomposed edges for engine and scoring.
@@ -2173,10 +2156,7 @@ async fn run_lineup_judgements(
                             if let Some(ref usage) = tw.usage {
                                 line["usage"] = usage.to_json();
                             }
-                            if let Err(e) = writer.append(&line) {
-                                abort_remaining(handles_iter.map(|(_, item)| item));
-                                return Err(e);
-                            }
+                            writer.append(&line)?;
                         }
                         if resolved.verbose {
                             let lineup_titles: Vec<&str> = slot.item_ids
@@ -2199,7 +2179,6 @@ async fn run_lineup_judgements(
                     }
                 }
                 Ok((Err(JudgementError::Fatal(msg)), ..)) => {
-                    abort_remaining(handles_iter.map(|(_, item)| item));
                     return Err(Error::Endpoint(msg));
                 }
                 Ok((Err(JudgementError::Failed(e)), _judge_id, judge_idx, finished_at)) => {
@@ -2215,7 +2194,7 @@ async fn run_lineup_judgements(
                         ));
                     }
                 }
-                Err(join_err) => propagate_join_error(join_err, handles_iter.map(|(_, item)| item)),
+                Err(join_err) => propagate_join_error(join_err),
             }
         }
 
@@ -3389,5 +3368,91 @@ mod tests {
         }
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_rank_aborts_tasks_when_future_dropped() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+
+        for lineup_size in [2usize, 3usize] {
+            let requests = Arc::new(AtomicUsize::new(0));
+            let first_started = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+
+            let (req_srv, start_srv, rel_srv) = (requests.clone(), first_started.clone(), release.clone());
+            let server = tokio::spawn(async move {
+                let verdict = if lineup_size == 2 {
+                    "Verdict: Option 1"
+                } else {
+                    "First place is Option A\nSecond place is Option B\nThird place is Option C"
+                };
+                let body = serde_json::json!({
+                    "choices": [{"message": {"content": verdict}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let (req_c, start_c, rel_c, resp) =
+                        (req_srv.clone(), start_srv.clone(), rel_srv.clone(), resp.clone());
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 8192];
+                        let _ = stream.read(&mut buf).await;
+                        req_c.fetch_add(1, Ordering::SeqCst);
+                        start_c.notify_one();
+                        rel_c.notified().await;
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            let req = RankRequest {
+                items: vec![Item::from("alpha"), Item::from("beta"), Item::from("gamma")],
+                criteria: vec!["Which is better?".into()],
+                config: config::NanojudgeConfig {
+                    logprobs: Some(false),
+                    deliberation_enabled: Some(false),
+                    lineup_size: Some(lineup_size),
+                    judgements_per_item: Some(4),
+                    judge: Some(vec![config::JudgeConfig {
+                        endpoint: format!("http://127.0.0.1:{port}"),
+                        model: "mock-judge".into(),
+                        temperature: Some(0.0),
+                        reasoning_effort: Some("none".into()),
+                        concurrency: Some(1),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                },
+                skip_probe: true,
+                ..Default::default()
+            };
+
+            tokio::select! {
+                res = run_request(req, Arc::new(AtomicBool::new(false)), Arc::new(SilentReporter)) => {
+                    panic!("lineup_size={lineup_size}: rank should have been cancelled before completing: {res:?}");
+                }
+                _ = first_started.notified() => {}
+            }
+
+            release.notify_waiters();
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            assert_eq!(
+                requests.load(Ordering::SeqCst),
+                1,
+                "lineup_size={lineup_size}: dropped rank future leaked background requests"
+            );
+
+            server.abort();
+        }
     }
 }

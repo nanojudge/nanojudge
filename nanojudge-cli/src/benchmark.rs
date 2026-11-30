@@ -534,9 +534,10 @@ pub async fn run_benchmark(
 
     let wall_clock_start = Instant::now();
 
-    // Run all judgements with bounded concurrency
+    // Run all judgements with bounded concurrency. `JoinSet` aborts all
+    // remaining tasks automatically on early return, panic, or caller drop.
     let fatal = Arc::new(FatalSlot::new());
-    let mut handles = Vec::with_capacity(tasks.len());
+    let mut join_set = tokio::task::JoinSet::new();
     for task in tasks {
         let sem = semaphore.clone();
         let client = client.clone();
@@ -547,7 +548,7 @@ pub async fn run_benchmark(
         let fatal = fatal.clone();
         let reporter = reporter.clone();
 
-        let handle = tokio::spawn(async move {
+        join_set.spawn(async move {
             let _permit = sem.acquire().await.unwrap();
             let start = Instant::now();
             let result = send_pair_judgement_request(&client, &config, &prompt, min_logprob_coverage).await;
@@ -594,30 +595,23 @@ pub async fn run_benchmark(
 
             Ok((pair_index, is_forward, single))
         });
-
-        handles.push(handle);
     }
 
     // Collect results
     let mut forward_results: Vec<Option<SingleResult>> = (0..num_pairs).map(|_| None).collect();
     let mut reverse_results: Vec<Option<SingleResult>> = (0..num_pairs).map(|_| None).collect();
 
-    let mut handles_iter = handles.into_iter();
-    while let Some(handle) = handles_iter.next() {
+    loop {
         if let Some(msg) = fatal.get() {
-            handle.abort();
-            for h in handles_iter {
-                h.abort();
-            }
             return Err(Error::Endpoint(msg));
         }
-        let abort_handle = handle.abort_handle();
         let outcome = tokio::select! {
-            r = handle => Ok(r),
-            msg = fatal.wait() => {
-                abort_handle.abort();
-                Err(msg)
-            }
+            biased;
+            msg = fatal.wait() => Err(msg),
+            r = join_set.join_next() => match r {
+                Some(res) => Ok(res),
+                None => break,
+            },
         };
         match outcome {
             Ok(Ok(Ok((pair_index, is_forward, result)))) => {
@@ -628,15 +622,9 @@ pub async fn run_benchmark(
                 }
             }
             Ok(Ok(Err(msg))) | Err(msg) => {
-                for h in handles_iter {
-                    h.abort();
-                }
                 return Err(Error::Endpoint(msg));
             }
             Ok(Err(join_err)) => {
-                for h in handles_iter {
-                    h.abort();
-                }
                 if join_err.is_panic() {
                     std::panic::resume_unwind(join_err.into_panic());
                 }
@@ -1048,5 +1036,59 @@ mod tests {
         assert!((reports[0].verdict_weights[1] - 0.5).abs() < 1e-9, "{:?}", reports[0].verdict_weights);
         let log_content = std::fs::read_to_string(reports[0].log_filename.as_deref().unwrap()).unwrap();
         assert!(log_content.contains("PARSED (Option 1: 75.0%, Option 2: 25.0%)"), "{log_content}");
+    }
+
+    #[tokio::test]
+    async fn test_benchmark_aborts_tasks_when_future_dropped() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+
+        let requests = Arc::new(AtomicUsize::new(0));
+        let first_started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+
+        let (req_srv, start_srv, rel_srv) = (requests.clone(), first_started.clone(), release.clone());
+        let server = tokio::spawn(async move {
+            let body = mock_verdict_body();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let (req_c, start_c, rel_c, resp) = (req_srv.clone(), start_srv.clone(), rel_srv.clone(), resp.clone());
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let _ = stream.read(&mut buf).await;
+                    req_c.fetch_add(1, Ordering::SeqCst);
+                    start_c.notify_one();
+                    rel_c.notified().await;
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let mut req = mock_request(&endpoint, None);
+        req.num_pairs = 5;
+        req.config.judge.as_mut().unwrap()[0].concurrency = Some(1);
+
+        tokio::select! {
+            res = run_request(req, Arc::new(SilentReporter)) => {
+                panic!("benchmark should have been cancelled before completing: {res:?}");
+            }
+            _ = first_started.notified() => {}
+        }
+
+        // Release the blocked server handler and yield: if remaining tasks were
+        // detached instead of aborted on drop, they would now fire requests 2..10.
+        release.notify_waiters();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+        server.abort();
     }
 }
