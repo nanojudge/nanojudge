@@ -460,7 +460,7 @@ fn create_unique_log_file(
 
 /// Run the benchmark for a single judge.
 #[allow(clippy::too_many_arguments)]
-pub async fn run_benchmark(
+async fn run_benchmark(
     llm_config: &LlmConfig,
     display_name: &str,
     num_pairs: usize,

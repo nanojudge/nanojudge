@@ -152,7 +152,7 @@ async fn run_judges(
 /// in the current format. Other settings don't change what the probe tests,
 /// except that a failed probe is redone under a longer `request_timeout_secs`
 /// or larger `max_tokens` (see `reprobe_reason`).
-pub async fn check_judges<'a>(
+pub(crate) async fn check_judges<'a>(
     judges: impl IntoIterator<Item = &'a ResolvedJudge>,
     records_path: Option<&Path>,
     reporter: &dyn Reporter,

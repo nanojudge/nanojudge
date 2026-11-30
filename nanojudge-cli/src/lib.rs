@@ -1,19 +1,20 @@
 pub mod args;
 pub mod benchmark;
 pub mod config;
-pub mod error;
-pub mod items;
+mod error;
+mod items;
 mod jsonl;
-pub mod llm;
+mod llm;
 pub mod output;
-pub mod parse;
+mod parse;
 pub mod probe;
-pub mod prompt;
+mod prompt;
 pub mod rank;
-pub mod report;
-pub mod resolve;
+mod report;
+mod resolve;
 pub mod score;
 
+pub use args::OutputFormat;
 pub use benchmark::{BenchmarkReport, BenchmarkRequest, LatencyStats};
 pub use config::{JudgeConfig, NanojudgeConfig};
 pub use error::{Error, Result};

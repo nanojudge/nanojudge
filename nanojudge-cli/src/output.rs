@@ -77,7 +77,7 @@ struct JsonOutput {
 
 /// Format a judgement count, e.g. "30 judgements, including 24 loaded".
 /// `total` already includes `loaded`; with nothing loaded it is "6 judgements".
-pub fn judgement_count(total: usize, loaded: Option<usize>, noun: &str) -> String {
+pub(crate) fn judgement_count(total: usize, loaded: Option<usize>, noun: &str) -> String {
     match loaded {
         Some(loaded) => format!("{total} {noun}, including {loaded} loaded"),
         None => format!("{total} {noun}"),
@@ -283,7 +283,7 @@ fn print_judge_panel_analytics(
 
 /// Report a compact live ranking table after a refit.
 /// If `limit` is 0, emits all items.
-pub fn print_live_table(
+pub(crate) fn print_live_table(
     rankings: &[RankedItem],
     names: &[String],
     refit: usize,
