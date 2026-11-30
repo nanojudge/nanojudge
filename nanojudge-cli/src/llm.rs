@@ -135,11 +135,6 @@ struct ChatCompletionRequest {
     presence_penalty: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     top_p: Option<f64>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    stop: Vec<&'static str>,
-    /// vLLM extension: include the stop string in the output text.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    include_stop_str_in_output: Option<bool>,
     /// Controls the model's reasoning (e.g. "none" to turn it off).
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<String>,
@@ -332,8 +327,6 @@ async fn send_chat_raw(
         top_logprobs: if config.logprobs { Some(TOP_LOGPROBS) } else { None },
         presence_penalty: config.presence_penalty,
         top_p: config.top_p,
-        stop: vec![],
-        include_stop_str_in_output: None,
         reasoning_effort: config.reasoning_effort.clone(),
         chat_template_kwargs: config.chat_template_kwargs.clone(),
         provider: config.provider.clone(),
