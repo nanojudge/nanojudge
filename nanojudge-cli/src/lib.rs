@@ -3,6 +3,7 @@ pub mod benchmark;
 pub mod config;
 pub mod error;
 pub mod items;
+mod jsonl;
 pub mod llm;
 pub mod output;
 pub mod parse;

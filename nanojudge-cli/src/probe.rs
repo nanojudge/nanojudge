@@ -2,7 +2,6 @@
 //! append the findings, with the raw requests and responses, to the probe file.
 //! The raw data is kept so new findings can be worked out from old probes.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -550,7 +549,7 @@ fn unix_ms() -> crate::Result<u64> {
     Ok(dur.as_millis() as u64)
 }
 
-/// Append one record as a single line, in a single write.
+/// Append one record as a single line, truncating back any partial write on error.
 fn append_record(path: &Path, record: &Value) -> crate::Result<()> {
     if let Some(dir) = path.parent()
         && !dir.as_os_str().is_empty()
@@ -558,17 +557,7 @@ fn append_record(path: &Path, record: &Value) -> crate::Result<()> {
         std::fs::create_dir_all(dir)
             .map_err(|e| Error::Io(format!("could not create {}: {e}", dir.display())))?;
     }
-    let mut line = serde_json::to_string(record)
-        .expect("probe record Value always serializes to JSON");
-    line.push('\n');
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map_err(|e| Error::Io(format!("could not open {}: {e}", path.display())))?;
-    file.write_all(line.as_bytes())
-        .map_err(|e| Error::Io(format!("could not write to {}: {e}", path.display())))?;
-    Ok(())
+    crate::jsonl::JsonlWriter::open(path.to_path_buf())?.append(record)
 }
 
 #[cfg(test)]
