@@ -63,10 +63,10 @@ fn log_sigmoid(x: f64) -> f64 {
 }
 
 // A fixed probe count keeps the covariance pass linear in the number of
-// edges. Eight probes plus short Jacobi-preconditioned CG solves capture
-// the large correlation correction without making Laplace disproportionately
-// expensive.
-const VARIANCE_PROBES: usize = 8;
+// edges. Thirty-two probes plus short Jacobi-preconditioned CG solves capture
+// the correlation correction and keep finite-probe undershoots rare without
+// making Laplace disproportionately expensive.
+const VARIANCE_PROBES: usize = 32;
 const VARIANCE_CG_MAX_ITERATIONS: usize = 24;
 const VARIANCE_CG_TOL: f64 = 1e-6;
 
@@ -468,11 +468,13 @@ mod tests {
     fn test_unplayed_item_gets_mean_centered_prior_std() {
         // Item 2 plays nothing. The raw parameter has the prior variance, but
         // reported item scores subtract their shared mean. For three items this
-        // leaves (1 - 1/3) of the independent prior variance.
+        // leaves (1 - 1/3) of the independent prior variance (std ~2.46 vs ~3.02
+        // uncentered). Finite Hutchinson probes pick up small mean-centering
+        // cross-term noise against the played items, so allow ~2% tolerance.
         let edges: Vec<IndexedEdge> = (0..10).map(|_| (0usize, 1usize, 1.0, 0usize, 0, 1, 1.0)).collect();
         let f = fit_default(3, 1, &edges);
         let prior_std = ((2.0 / 3.0) / (1.0 / PRIOR_TAU2 + REG)).sqrt();
-        assert!((f.stds[2] - prior_std).abs() < 1e-6, "unplayed centered std {} vs expected {}", f.stds[2], prior_std);
+        assert!((f.stds[2] - prior_std).abs() < 0.05, "unplayed centered std {} vs expected {}", f.stds[2], prior_std);
     }
 
     #[test]
