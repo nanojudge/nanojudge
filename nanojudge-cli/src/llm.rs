@@ -90,6 +90,7 @@ pub(crate) fn describe_request_error(e: &reqwest::Error, timeout: Option<Duratio
 }
 
 /// Configuration for the LLM endpoint.
+#[derive(Clone)]
 pub struct LlmConfig {
     pub endpoint: String,
     pub model: String,

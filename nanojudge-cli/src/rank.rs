@@ -121,29 +121,6 @@ where
     }
 }
 
-/// A `JoinHandle` that aborts its task if dropped before completion.
-///
-/// Storing these in a `Vec` preserves spawn-order collection while guaranteeing
-/// every uncollected task is aborted on early return, panic, or caller drop.
-struct AbortOnDropHandle<T>(tokio::task::JoinHandle<T>);
-
-impl<T> Drop for AbortOnDropHandle<T> {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
-impl<T> Future for AbortOnDropHandle<T> {
-    type Output = Result<T, tokio::task::JoinError>;
-
-    fn poll(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Self::Output> {
-        std::pin::Pin::new(&mut self.0).poll(cx)
-    }
-}
-
 fn propagate_join_error(join_err: tokio::task::JoinError) -> ! {
     if join_err.is_panic() {
         std::panic::resume_unwind(join_err.into_panic());
@@ -151,25 +128,27 @@ fn propagate_join_error(join_err: tokio::task::JoinError) -> ! {
     panic!("Judgement task cancelled unexpectedly: {join_err}");
 }
 
+/// Called when a worker's result oneshot closes without a value (meaning a
+/// worker task for that judge panicked or was unexpectedly cancelled). Clears
+/// pending work for that judge and re-raises the worker's panic payload.
+async fn propagate_worker_panic<J>(
+    workers: &mut tokio::task::JoinSet<()>,
+    queue: &std::sync::Mutex<std::collections::VecDeque<J>>,
+) -> ! {
+    queue.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    while let Some(res) = workers.join_next().await {
+        if let Err(join_err) = res {
+            propagate_join_error(join_err);
+        }
+    }
+    panic!("Judgement worker exited without delivering a result");
+}
+
 /// Whether a judge's repeated prompts reuse earlier results (see `ReuseCache`).
 fn reuses_results(judge: &ResolvedJudge, deliberation_enabled: bool, lineup_size: usize) -> bool {
     !deliberation_enabled
         && judge.reasoning_effort.as_deref() == Some("none")
         && ((judge.logprobs && lineup_size == 2) || judge.temperature == 0.0)
-}
-
-/// What one judgement asks: its items in presentation order and the prompt.
-struct Slot {
-    item_ids: Vec<i64>,
-    prompt: Arc<String>,
-    prompt_hash: u64,
-}
-
-impl Slot {
-    fn new(item_ids: Vec<i64>, prompt: String) -> Self {
-        let prompt_hash = prompt_hash(&prompt);
-        Slot { item_ids, prompt: Arc::new(prompt), prompt_hash }
-    }
 }
 
 /// A loaded judgement that repeats of its prompt in this run reuse. `record`
@@ -595,7 +574,6 @@ struct RunSetup {
     judge_ids: Vec<u64>,
     judge_info: JudgeInfo,
     judge_llm_configs: Vec<Arc<LlmConfig>>,
-    judge_semaphores: Vec<Arc<tokio::sync::Semaphore>>,
     normalized_weights: Vec<f64>,
     judge_min_logprob_coverages: Vec<f64>,
     judge_verdict_temperatures: Vec<f64>,
@@ -708,10 +686,6 @@ async fn setup_run(
             request_timeout: j.request_timeout,
         })
     }).collect();
-
-    let judge_semaphores: Vec<Arc<tokio::sync::Semaphore>> = judges.iter()
-        .map(|j| Arc::new(tokio::sync::Semaphore::new(j.concurrency)))
-        .collect();
 
     // Compute normalized weights for judgement assignment
     let total_weight: f64 = judges.iter().map(|j| j.weight).sum();
@@ -907,7 +881,6 @@ async fn setup_run(
         judge_ids,
         judge_info,
         judge_llm_configs,
-        judge_semaphores,
         normalized_weights,
         judge_min_logprob_coverages,
         judge_verdict_temperatures,
@@ -1436,7 +1409,6 @@ async fn run_pairwise_judgements(
         judge_ids,
         judge_info,
         judge_llm_configs,
-        judge_semaphores,
         normalized_weights,
         judge_min_logprob_coverages,
         judge_verdict_temperatures,
@@ -1456,11 +1428,13 @@ async fn run_pairwise_judgements(
         reporter,
     } = setup;
 
-    let save_prompt_text = resolved.save_prompt_text;
+    let save_prompt_text = save_file.is_some() && resolved.save_prompt_text;
     let save_response_text = resolved.save_response_text;
     let save_reasoning_text = resolved.save_reasoning_text;
-    let deliberation_length = resolved.deliberation_length.clone();
+    let deliberation_length = Arc::new(resolved.deliberation_length.clone());
+    let criteria = Arc::new(criteria);
     let max_retries = resolved.retries;
+    let has_failures_file = failures_file.is_some();
 
     let mut total_judgements: usize = 0;
     let mut total_retries: usize = 0;
@@ -1481,7 +1455,7 @@ async fn run_pairwise_judgements(
         &mut engine, &item_ids, &interim_scoring_options, &judge_info, &resolved, reporter.as_ref(),
     );
     let reusing: Vec<bool> = judges.iter().map(|j| reuses_results(j, resolved.deliberation_enabled, resolved.lineup_size)).collect();
-    let mut reuse_cache = seed_reuse_cache(loaded_reuse, loaded_pair_result);
+    let reuse_cache = Arc::new(std::sync::Mutex::new(seed_reuse_cache(loaded_reuse, loaded_pair_result)));
     let mut reused_judgements = 0usize;
     let mut refits_run = 0usize;
     let mut judgements_done = 0usize;
@@ -1522,9 +1496,6 @@ async fn run_pairwise_judgements(
             &mut judge_assign_rng,
         );
 
-        let mut handles = Vec::with_capacity(pairs.len());
-        let fatal = Arc::new(FatalSlot::new());
-
         let precomputed_temperatures: Vec<f64> = pairs.iter().enumerate().map(|(pair_idx, _)| {
             let judge_idx = pair_assignments[pair_idx];
             let base = judges[judge_idx].temperature;
@@ -1532,82 +1503,159 @@ async fn run_pairwise_judgements(
             crate::llm::jittered_temperature(base, jitter, &mut jitter_rng)
         }).collect();
 
-        for (pair_idx, (id_a, id_b)) in pairs.iter().enumerate() {
+        struct PairJob {
+            id_a: i64,
+            id_b: i64,
+            criterion_idx: usize,
+            temperature: f64,
+        }
+        type PairOut = (
+            Result<(Arc<Judged<PairJudgementResult>>, bool), JudgementError>,
+            u64,
+            Option<String>,
+            u64,
+            usize,
+            std::time::Instant,
+        );
+
+        let mut judge_queues: Vec<std::collections::VecDeque<(PairJob, tokio::sync::oneshot::Sender<PairOut>)>> =
+            (0..judges.len()).map(|_| std::collections::VecDeque::new()).collect();
+        let mut receivers: Vec<(tokio::sync::oneshot::Receiver<PairOut>, usize, i64, i64)> =
+            Vec::with_capacity(pairs.len());
+
+        for (pair_idx, &(id_a, id_b)) in pairs.iter().enumerate() {
             let judge_idx = pair_assignments[pair_idx];
-            let sem = judge_semaphores[judge_idx].clone();
-            let client = client.clone();
-            let base_config = &judge_llm_configs[judge_idx];
-            let llm_config = Arc::new(LlmConfig {
-                temperature: precomputed_temperatures[pair_idx],
-                endpoint: base_config.endpoint.clone(),
-                model: base_config.model.clone(),
-                api_key: base_config.api_key.clone(),
-                presence_penalty: base_config.presence_penalty,
-                top_p: base_config.top_p,
-                logprobs: base_config.logprobs,
-                max_tokens: base_config.max_tokens,
-                reasoning_effort: base_config.reasoning_effort.clone(),
-                chat_template_kwargs: base_config.chat_template_kwargs.clone(),
-                provider: base_config.provider.clone(),
-                request_timeout: base_config.request_timeout,
-            });
-            let titles = titles.clone();
-            let (a, b) = (*id_a as usize, *id_b as usize);
-            let slot = Slot::new(vec![*id_a, *id_b], build_prompt(
-                &template,
-                &criteria[criterion_assignments[pair_idx]],
-                &texts[a],
-                &texts[b],
-                &titles[a],
-                &titles[b],
-                &deliberation_length,
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            judge_queues[judge_idx].push_back((
+                PairJob {
+                    id_a,
+                    id_b,
+                    criterion_idx: criterion_assignments[pair_idx],
+                    temperature: precomputed_temperatures[pair_idx],
+                },
+                tx,
             ));
-            let prompt = slot.prompt.clone();
-            let min_logprob_coverage = judge_min_logprob_coverages[judge_idx];
-            let assigned_judge_id = judge_ids[judge_idx];
-            let judge_name = judge_display_names[judge_idx].clone();
-            let temperature = precomputed_temperatures[pair_idx];
-            let cell = reusing[judge_idx].then(|| {
-                reuse_cache.entry((judge_idx, slot.prompt_hash)).or_default().clone()
-            });
+            receivers.push((rx, judge_idx, id_a, id_b));
+        }
 
-            let verbose = resolved.verbose;
-            let fatal_task = fatal.clone();
-            let reporter_task = reporter.clone();
-            let handle = tokio::spawn(async move {
-                let has_verdict = |r: &PairJudgementResult| r.parse_result.category_probs.is_some();
-                let result = judge_or_reuse(cell, has_verdict, move || async move {
-                    let _permit = sem.acquire().await.unwrap();
-                    let result = judge_pair(
-                        &client,
-                        &llm_config,
-                        &prompt,
-                        &titles[a],
-                        &titles[b],
-                        min_logprob_coverage,
-                        max_retries,
-                        verbose,
-                        &judge_name,
-                        reporter_task.as_ref(),
-                    )
-                    .await?;
-                    Ok(Judged { result, temperature })
-                })
-                .await;
-                if let Err(JudgementError::Fatal(ref msg)) = result {
-                    fatal_task.set(msg.clone());
-                }
-                (result, assigned_judge_id, judge_idx, std::time::Instant::now())
-            });
+        let judge_queues: Vec<Arc<std::sync::Mutex<std::collections::VecDeque<_>>>> =
+            judge_queues.into_iter().map(|q| Arc::new(std::sync::Mutex::new(q))).collect();
+        let fatal = Arc::new(FatalSlot::new());
+        // Spawn only `concurrency` workers per judge (bounded by assigned work)
+        // so prompts and in-flight state stay O(concurrency) even on 100k+ item
+        // batches. `JoinSet` aborts all workers automatically on drop.
+        let mut judge_workers: Vec<tokio::task::JoinSet<()>> = (0..judges.len())
+            .map(|_| tokio::task::JoinSet::new())
+            .collect();
 
-            handles.push((AbortOnDropHandle(handle), judge_idx, slot));
+        for (judge_idx, judge) in judges.iter().enumerate() {
+            let queue_len = judge_queues[judge_idx].lock().unwrap().len();
+            let worker_count = judge.concurrency.min(queue_len);
+            for _ in 0..worker_count {
+                let queue = judge_queues[judge_idx].clone();
+                let client = client.clone();
+                let mut llm_config = (*judge_llm_configs[judge_idx]).clone();
+                let titles = titles.clone();
+                let texts = texts.clone();
+                let template = template.clone();
+                let criteria = criteria.clone();
+                let deliberation_length = deliberation_length.clone();
+                let min_logprob_coverage = judge_min_logprob_coverages[judge_idx];
+                let assigned_judge_id = judge_ids[judge_idx];
+                let judge_name = judge_display_names[judge_idx].clone();
+                let reuse_enabled = reusing[judge_idx];
+                let reuse_cache = reuse_cache.clone();
+                let verbose = resolved.verbose;
+                let fatal_task = fatal.clone();
+                let reporter_task = reporter.clone();
+
+                judge_workers[judge_idx].spawn(async move {
+                    loop {
+                        if fatal_task.get().is_some() {
+                            break;
+                        }
+                        let next_job = queue
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .pop_front();
+                        let Some((job, tx)) = next_job else {
+                            break;
+                        };
+                        let (a, b) = (job.id_a as usize, job.id_b as usize);
+                        let prompt = build_prompt(
+                            &template,
+                            &criteria[job.criterion_idx],
+                            &texts[a],
+                            &texts[b],
+                            &titles[a],
+                            &titles[b],
+                            &deliberation_length,
+                        );
+                        let hash = prompt_hash(&prompt);
+                        let cell = reuse_enabled.then(|| {
+                            reuse_cache
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .entry((judge_idx, hash))
+                                .or_default()
+                                .clone()
+                        });
+                        llm_config.temperature = job.temperature;
+                        let has_verdict = |r: &PairJudgementResult| r.parse_result.category_probs.is_some();
+                        let result = judge_or_reuse(cell, has_verdict, || {
+                            let client = &client;
+                            let llm_config = &llm_config;
+                            let prompt = &prompt;
+                            let title_a = &titles[a];
+                            let title_b = &titles[b];
+                            let judge_name = &judge_name;
+                            let reporter_ref = reporter_task.as_ref();
+                            let temperature = job.temperature;
+                            async move {
+                                let result = judge_pair(
+                                    client,
+                                    llm_config,
+                                    prompt,
+                                    title_a,
+                                    title_b,
+                                    min_logprob_coverage,
+                                    max_retries,
+                                    verbose,
+                                    judge_name,
+                                    reporter_ref,
+                                )
+                                .await?;
+                                Ok(Judged { result, temperature })
+                            }
+                        })
+                        .await;
+                        if let Err(JudgementError::Fatal(ref msg)) = result {
+                            fatal_task.set(msg.clone());
+                        }
+                        let saved_prompt = match &result {
+                            Ok((judged, _)) if has_verdict(&judged.result) => save_prompt_text.then_some(prompt),
+                            Ok(_) => has_failures_file.then_some(prompt),
+                            Err(_) => None,
+                        };
+                        let _ = tx.send((
+                            result,
+                            hash,
+                            saved_prompt,
+                            assigned_judge_id,
+                            judge_idx,
+                            std::time::Instant::now(),
+                        ));
+                    }
+                });
+            }
         }
 
         let mut refit_results: Vec<Edge> = Vec::new();
         let mut judge_last_finish: Vec<Option<std::time::Instant>> = vec![None; judges.len()];
         let mut judge_aborted: Vec<usize> = vec![0; judges.len()];
+        let mut workers_aborted = false;
 
-        for (pair_result_idx, (handle, handle_judge_idx, slot)) in handles.into_iter().enumerate() {
+        for (pair_result_idx, (rx, handle_judge_idx, id1, id2)) in receivers.into_iter().enumerate() {
             if let Some(msg) = fatal.get() {
                 return Err(Error::Endpoint(msg));
             }
@@ -1618,24 +1666,33 @@ async fn run_pairwise_judgements(
             // the fit. Dropping the whole tail keeps the collected set an
             // unbiased spawn-order prefix.
             if cancelled.load(Ordering::Relaxed) {
+                if !workers_aborted {
+                    for w in &mut judge_workers {
+                        w.abort_all();
+                    }
+                    workers_aborted = true;
+                }
                 judge_aborted[handle_judge_idx] += 1;
                 continue;
             }
             let cancelled_ref = &cancelled;
             let result = tokio::select! {
-                r = handle => r,
+                r = rx => r,
                 msg = fatal.wait() => return Err(Error::Endpoint(msg)),
                 _ = async { while !cancelled_ref.load(Ordering::Relaxed) { tokio::time::sleep(std::time::Duration::from_millis(50)).await; } } => {
+                    for w in &mut judge_workers {
+                        w.abort_all();
+                    }
+                    workers_aborted = true;
                     judge_aborted[handle_judge_idx] += 1;
                     continue;
                 }
             };
             match result {
-                Ok((Ok((judged, reused)), assigned_judge_id, judge_idx, finished_at)) => {
+                Ok((Ok((judged, reused)), hash, saved_prompt, assigned_judge_id, judge_idx, finished_at)) => {
                     let result = &judged.result;
                     let actual_temperature = judged.temperature;
                     let criterion = &criteria[criterion_assignments[pair_result_idx]];
-                    let (id1, id2) = (slot.item_ids[0], slot.item_ids[1]);
                     // Track latest finish time per judge before this refit.
                     let entry = &mut judge_last_finish[judge_idx];
                     if entry.is_none() || finished_at > entry.unwrap() {
@@ -1673,7 +1730,7 @@ async fn run_pairwise_judgements(
                                 "provider": judges[judge_idx].provider,
                                 "chat_template_kwargs": judges[judge_idx].chat_template_kwargs,
                                 "criterion": criterion,
-                                "prompt_hash": format!("{:016x}", slot.prompt_hash),
+                                "prompt_hash": format!("{:016x}", hash),
                                 "logprobs": logprobs_mode,
                                 "retries_used": if reused { 0 } else { result.retries_used },
                                 "hit_max_tokens": result.hit_max_tokens,
@@ -1682,8 +1739,8 @@ async fn run_pairwise_judgements(
                             if let (false, Some(usage)) = (reused, &result.usage) {
                                 line["usage"] = usage.to_json();
                             }
-                            if save_prompt_text {
-                                line["prompt"] = serde_json::json!(*slot.prompt);
+                            if let Some(prompt_text) = saved_prompt {
+                                line["prompt"] = serde_json::json!(prompt_text);
                             }
                             if save_response_text {
                                 line["response"] = serde_json::json!(result.response_text);
@@ -1719,11 +1776,11 @@ async fn run_pairwise_judgements(
                                 "provider": judges[judge_idx].provider,
                                 "chat_template_kwargs": judges[judge_idx].chat_template_kwargs,
                                 "criterion": criterion,
-                                "prompt_hash": format!("{:016x}", slot.prompt_hash),
+                                "prompt_hash": format!("{:016x}", hash),
                                 "logprobs": logprobs_mode,
                                 "retries_used": result.retries_used,
                                 "hit_max_tokens": result.hit_max_tokens,
-                                "prompt": *slot.prompt,
+                                "prompt": saved_prompt.expect("failure prompt must be kept when failures_file is set"),
                                 "response": result.response_text,
                                 "reasoning": result.reasoning_text,
                             });
@@ -1753,7 +1810,7 @@ async fn run_pairwise_judgements(
                 Ok((Err(JudgementError::Fatal(msg)), ..)) => {
                     return Err(Error::Endpoint(msg));
                 }
-                Ok((Err(JudgementError::Failed(e)), _judge_id, judge_idx, finished_at)) => {
+                Ok((Err(JudgementError::Failed(e)), _hash, _saved_prompt, _judge_id, judge_idx, finished_at)) => {
                     let entry = &mut judge_last_finish[judge_idx];
                     if entry.is_none() || finished_at > entry.unwrap() {
                         *entry = Some(finished_at);
@@ -1766,7 +1823,13 @@ async fn run_pairwise_judgements(
                         ));
                     }
                 }
-                Err(join_err) => propagate_join_error(join_err),
+                Err(_) => {
+                    propagate_worker_panic(
+                        &mut judge_workers[handle_judge_idx],
+                        &judge_queues[handle_judge_idx],
+                    )
+                    .await
+                }
             }
         }
 
@@ -1865,7 +1928,6 @@ async fn run_lineup_judgements(
         judge_ids,
         judge_info,
         judge_llm_configs,
-        judge_semaphores,
         normalized_weights,
         judge_min_logprob_coverages,
         judge_verdict_temperatures,
@@ -1886,11 +1948,13 @@ async fn run_lineup_judgements(
     } = setup;
 
     let lineup_size = resolved.lineup_size;
-    let save_prompt_text = resolved.save_prompt_text;
+    let save_prompt_text = save_file.is_some() && resolved.save_prompt_text;
     let save_response_text = resolved.save_response_text;
     let save_reasoning_text = resolved.save_reasoning_text;
-    let deliberation_length = resolved.deliberation_length.clone();
+    let deliberation_length = Arc::new(resolved.deliberation_length.clone());
+    let criteria = Arc::new(criteria);
     let max_retries = resolved.retries;
+    let has_failures_file = failures_file.is_some();
 
     // total_judgements counts LLM calls (successfully-parsed lineups).
     let mut total_judgements: usize = 0;
@@ -1914,7 +1978,7 @@ async fn run_lineup_judgements(
         &mut engine, &item_ids, &interim_scoring_options, &judge_info, resolved, reporter.as_ref(),
     );
     let reusing: Vec<bool> = judges.iter().map(|j| reuses_results(j, resolved.deliberation_enabled, lineup_size)).collect();
-    let mut reuse_cache = seed_reuse_cache(loaded_reuse, loaded_lineup_result);
+    let reuse_cache = Arc::new(std::sync::Mutex::new(seed_reuse_cache(loaded_reuse, loaded_lineup_result)));
     let mut reused_judgements = 0usize;
     let mut refits_run = 0usize;
     let mut judgements_done = 0usize;
@@ -1935,97 +1999,175 @@ async fn run_lineup_judgements(
         }
 
         let lineups = engine.generate_lineups(judgements_before_refit, lineup_size);
+        let lineups_count = lineups.len();
         let collection_start = std::time::Instant::now();
 
-        cumulative_total_pairs += lineups.len();
+        cumulative_total_pairs += lineups_count;
         let judge_assignments = assign_judgements_to_judges(
-            lineups.len(), &normalized_weights, &mut cumulative_judge_pairs,
+            lineups_count, &normalized_weights, &mut cumulative_judge_pairs,
             cumulative_total_pairs, &mut judge_assign_rng,
         );
         let criterion_weights: Vec<f64> = vec![1.0 / criteria.len() as f64; criteria.len()];
         let criterion_assignments = assign_judgements_to_judges(
-            lineups.len(), &criterion_weights, &mut cumulative_criterion_pairs,
+            lineups_count, &criterion_weights, &mut cumulative_criterion_pairs,
             cumulative_total_pairs, &mut judge_assign_rng,
         );
 
-        let precomputed_temperatures: Vec<f64> = (0..lineups.len()).map(|idx| {
+        let precomputed_temperatures: Vec<f64> = (0..lineups_count).map(|idx| {
             let judge_idx = judge_assignments[idx];
             let base = judges[judge_idx].temperature;
             let jitter = judges[judge_idx].temperature_jitter;
             crate::llm::jittered_temperature(base, jitter, &mut jitter_rng)
         }).collect();
 
-        let mut handles = Vec::with_capacity(lineups.len());
-        let fatal = Arc::new(FatalSlot::new());
-        for (lineup_idx, lineup) in lineups.iter().enumerate() {
+        struct LineupJob {
+            slot_ids: Vec<i64>,
+            criterion_idx: usize,
+            temperature: f64,
+        }
+        type LineupOut = (
+            Result<(Arc<Judged<LineupJudgementResult>>, bool), JudgementError>,
+            u64,
+            Option<String>,
+            u64,
+            usize,
+            std::time::Instant,
+        );
+
+        let mut judge_queues: Vec<std::collections::VecDeque<(LineupJob, tokio::sync::oneshot::Sender<LineupOut>)>> =
+            (0..judges.len()).map(|_| std::collections::VecDeque::new()).collect();
+        let mut receivers: Vec<(tokio::sync::oneshot::Receiver<LineupOut>, usize, Vec<i64>)> =
+            Vec::with_capacity(lineups.len());
+
+        for (lineup_idx, lineup) in lineups.into_iter().enumerate() {
             // Shuffle the lineup into random slot order so no item has a fixed
             // presentation position (every permutation equally likely).
             // The verdict indexes options A/B/C/... in this slot order.
-            let mut slot_ids = lineup.clone();
+            let mut slot_ids = lineup;
             slot_ids.shuffle(&mut slot_rng);
             let judge_idx = judge_assignments[lineup_idx];
-            let sem = judge_semaphores[judge_idx].clone();
-            let client = client.clone();
-            let base_config = &judge_llm_configs[judge_idx];
-            let llm_config = Arc::new(LlmConfig {
-                temperature: precomputed_temperatures[lineup_idx],
-                endpoint: base_config.endpoint.clone(),
-                model: base_config.model.clone(),
-                api_key: base_config.api_key.clone(),
-                presence_penalty: base_config.presence_penalty,
-                top_p: base_config.top_p,
-                logprobs: base_config.logprobs,
-                max_tokens: base_config.max_tokens,
-                reasoning_effort: base_config.reasoning_effort.clone(),
-                chat_template_kwargs: base_config.chat_template_kwargs.clone(),
-                provider: base_config.provider.clone(),
-                request_timeout: base_config.request_timeout,
-            });
-            let option_texts: Vec<&str> = slot_ids.iter().map(|&id| texts[id as usize].as_str()).collect();
-            let slot = Slot::new(slot_ids, build_lineup_prompt(
-                &template,
-                &criteria[criterion_assignments[lineup_idx]],
-                &option_texts,
-                &deliberation_length,
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            judge_queues[judge_idx].push_back((
+                LineupJob {
+                    slot_ids: slot_ids.clone(),
+                    criterion_idx: criterion_assignments[lineup_idx],
+                    temperature: precomputed_temperatures[lineup_idx],
+                },
+                tx,
             ));
-            let prompt = slot.prompt.clone();
-            let min_logprob_coverage = judge_min_logprob_coverages[judge_idx];
-            let assigned_judge_id = judge_ids[judge_idx];
-            let judge_name = judge_display_names[judge_idx].clone();
-            let verbose = resolved.verbose;
-            let temperature = precomputed_temperatures[lineup_idx];
-            let cell = reusing[judge_idx].then(|| {
-                reuse_cache.entry((judge_idx, slot.prompt_hash)).or_default().clone()
-            });
+            receivers.push((rx, judge_idx, slot_ids));
+        }
 
-            let fatal_task = fatal.clone();
-            let reporter_task = reporter.clone();
-            let handle = tokio::spawn(async move {
-                let has_verdict = |r: &LineupJudgementResult| r.verdict.is_some();
-                let result = judge_or_reuse(cell, has_verdict, move || async move {
-                    let _permit = sem.acquire().await.unwrap();
-                    let result = judge_lineup(
-                        &client, &llm_config, &prompt, lineup_size,
-                        min_logprob_coverage, max_retries, verbose, &judge_name,
-                        reporter_task.as_ref(),
-                    ).await?;
-                    Ok(Judged { result, temperature })
-                })
-                .await;
-                if let Err(JudgementError::Fatal(ref msg)) = result {
-                    fatal_task.set(msg.clone());
-                }
-                (result, assigned_judge_id, judge_idx, std::time::Instant::now())
-            });
-            handles.push((AbortOnDropHandle(handle), judge_idx, slot));
+        let judge_queues: Vec<Arc<std::sync::Mutex<std::collections::VecDeque<_>>>> =
+            judge_queues.into_iter().map(|q| Arc::new(std::sync::Mutex::new(q))).collect();
+        let fatal = Arc::new(FatalSlot::new());
+        let mut judge_workers: Vec<tokio::task::JoinSet<()>> = (0..judges.len())
+            .map(|_| tokio::task::JoinSet::new())
+            .collect();
+
+        for (judge_idx, judge) in judges.iter().enumerate() {
+            let queue_len = judge_queues[judge_idx].lock().unwrap().len();
+            let worker_count = judge.concurrency.min(queue_len);
+            for _ in 0..worker_count {
+                let queue = judge_queues[judge_idx].clone();
+                let client = client.clone();
+                let mut llm_config = (*judge_llm_configs[judge_idx]).clone();
+                let texts = texts.clone();
+                let template = template.clone();
+                let criteria = criteria.clone();
+                let deliberation_length = deliberation_length.clone();
+                let min_logprob_coverage = judge_min_logprob_coverages[judge_idx];
+                let assigned_judge_id = judge_ids[judge_idx];
+                let judge_name = judge_display_names[judge_idx].clone();
+                let reuse_enabled = reusing[judge_idx];
+                let reuse_cache = reuse_cache.clone();
+                let verbose = resolved.verbose;
+                let fatal_task = fatal.clone();
+                let reporter_task = reporter.clone();
+
+                judge_workers[judge_idx].spawn(async move {
+                    loop {
+                        if fatal_task.get().is_some() {
+                            break;
+                        }
+                        let next_job = queue
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .pop_front();
+                        let Some((job, tx)) = next_job else {
+                            break;
+                        };
+                        let option_texts: Vec<&str> =
+                            job.slot_ids.iter().map(|&id| texts[id as usize].as_str()).collect();
+                        let prompt = build_lineup_prompt(
+                            &template,
+                            &criteria[job.criterion_idx],
+                            &option_texts,
+                            &deliberation_length,
+                        );
+                        let hash = prompt_hash(&prompt);
+                        let cell = reuse_enabled.then(|| {
+                            reuse_cache
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .entry((judge_idx, hash))
+                                .or_default()
+                                .clone()
+                        });
+                        llm_config.temperature = job.temperature;
+                        let has_verdict = |r: &LineupJudgementResult| r.verdict.is_some();
+                        let result = judge_or_reuse(cell, has_verdict, || {
+                            let client = &client;
+                            let llm_config = &llm_config;
+                            let prompt = &prompt;
+                            let judge_name = &judge_name;
+                            let reporter_ref = reporter_task.as_ref();
+                            let temperature = job.temperature;
+                            async move {
+                                let result = judge_lineup(
+                                    client,
+                                    llm_config,
+                                    prompt,
+                                    lineup_size,
+                                    min_logprob_coverage,
+                                    max_retries,
+                                    verbose,
+                                    judge_name,
+                                    reporter_ref,
+                                )
+                                .await?;
+                                Ok(Judged { result, temperature })
+                            }
+                        })
+                        .await;
+                        if let Err(JudgementError::Fatal(ref msg)) = result {
+                            fatal_task.set(msg.clone());
+                        }
+                        let saved_prompt = match &result {
+                            Ok((judged, _)) if has_verdict(&judged.result) => save_prompt_text.then_some(prompt),
+                            Ok(_) => has_failures_file.then_some(prompt),
+                            Err(_) => None,
+                        };
+                        let _ = tx.send((
+                            result,
+                            hash,
+                            saved_prompt,
+                            assigned_judge_id,
+                            judge_idx,
+                            std::time::Instant::now(),
+                        ));
+                    }
+                });
+            }
         }
 
         let mut refit_results: Vec<Edge> = Vec::new();
         let mut calls_before_refit: usize = 0;
         let mut judge_last_finish: Vec<Option<std::time::Instant>> = vec![None; judges.len()];
         let mut judge_aborted: Vec<usize> = vec![0; judges.len()];
+        let mut workers_aborted = false;
 
-        for (lineup_result_idx, (handle, handle_judge_idx, slot)) in handles.into_iter().enumerate() {
+        for (lineup_result_idx, (rx, handle_judge_idx, slot_ids)) in receivers.into_iter().enumerate() {
             if let Some(msg) = fatal.get() {
                 return Err(Error::Endpoint(msg));
             }
@@ -2036,20 +2178,30 @@ async fn run_lineup_judgements(
             // the fit. Dropping the whole tail keeps the collected set an
             // unbiased spawn-order prefix.
             if cancelled.load(Ordering::Relaxed) {
+                if !workers_aborted {
+                    for w in &mut judge_workers {
+                        w.abort_all();
+                    }
+                    workers_aborted = true;
+                }
                 judge_aborted[handle_judge_idx] += 1;
                 continue;
             }
             let cancelled_ref = &cancelled;
             let result = tokio::select! {
-                r = handle => r,
+                r = rx => r,
                 msg = fatal.wait() => return Err(Error::Endpoint(msg)),
                 _ = async { while !cancelled_ref.load(Ordering::Relaxed) { tokio::time::sleep(std::time::Duration::from_millis(50)).await; } } => {
+                    for w in &mut judge_workers {
+                        w.abort_all();
+                    }
+                    workers_aborted = true;
                     judge_aborted[handle_judge_idx] += 1;
                     continue;
                 }
             };
             match result {
-                Ok((Ok((judged, reused)), assigned_judge_id, judge_idx, finished_at)) => {
+                Ok((Ok((judged, reused)), hash, saved_prompt, assigned_judge_id, judge_idx, finished_at)) => {
                     let tw = &judged.result;
                     let actual_temperature = judged.temperature;
                     let criterion = &criteria[criterion_assignments[lineup_result_idx]];
@@ -2075,11 +2227,11 @@ async fn run_lineup_judgements(
                     if let Some(verdict) = &tw.verdict {
                         calls_before_refit += 1;
                         if let Some(ref mut writer) = save_file {
-                            let lineup_titles: Vec<&str> = slot.item_ids
+                            let lineup_titles: Vec<&str> = slot_ids
                                 .iter()
                                 .map(|&id| titles[id as usize].as_str())
                                 .collect();
-                            let lineup_hashes: Vec<&str> = slot.item_ids
+                            let lineup_hashes: Vec<&str> = slot_ids
                                 .iter()
                                 .map(|&id| text_hashes[id as usize].as_str())
                                 .collect();
@@ -2097,7 +2249,7 @@ async fn run_lineup_judgements(
                                 "provider": judges[judge_idx].provider,
                                 "chat_template_kwargs": judges[judge_idx].chat_template_kwargs,
                                 "criterion": criterion,
-                                "prompt_hash": format!("{:016x}", slot.prompt_hash),
+                                "prompt_hash": format!("{:016x}", hash),
                                 "logprobs": logprobs_mode,
                                 "retries_used": if reused { 0 } else { tw.retries_used },
                                 "hit_max_tokens": tw.hit_max_tokens,
@@ -2106,8 +2258,8 @@ async fn run_lineup_judgements(
                             if let (false, Some(usage)) = (reused, &tw.usage) {
                                 line["usage"] = usage.to_json();
                             }
-                            if save_prompt_text {
-                                line["prompt"] = serde_json::json!(*slot.prompt);
+                            if let Some(prompt_text) = saved_prompt {
+                                line["prompt"] = serde_json::json!(prompt_text);
                             }
                             if save_response_text {
                                 line["response"] = serde_json::json!(tw.response_text);
@@ -2120,7 +2272,7 @@ async fn run_lineup_judgements(
 
                         // Decomposed edges for engine and scoring.
                         let mut edges = lineup_verdict_to_edges(
-                            &slot.item_ids,
+                            &slot_ids,
                             verdict,
                             assigned_judge_id,
                         );
@@ -2129,11 +2281,11 @@ async fn run_lineup_judgements(
                     } else {
                         failed_parse += 1;
                         if let Some(ref mut writer) = failures_file {
-                            let lineup_titles: Vec<&str> = slot.item_ids
+                            let lineup_titles: Vec<&str> = slot_ids
                                 .iter()
                                 .map(|&id| titles[id as usize].as_str())
                                 .collect();
-                            let lineup_hashes: Vec<&str> = slot.item_ids
+                            let lineup_hashes: Vec<&str> = slot_ids
                                 .iter()
                                 .map(|&id| text_hashes[id as usize].as_str())
                                 .collect();
@@ -2149,11 +2301,11 @@ async fn run_lineup_judgements(
                                 "provider": judges[judge_idx].provider,
                                 "chat_template_kwargs": judges[judge_idx].chat_template_kwargs,
                                 "criterion": criterion,
-                                "prompt_hash": format!("{:016x}", slot.prompt_hash),
+                                "prompt_hash": format!("{:016x}", hash),
                                 "logprobs": logprobs_mode,
                                 "retries_used": tw.retries_used,
                                 "hit_max_tokens": tw.hit_max_tokens,
-                                "prompt": *slot.prompt,
+                                "prompt": saved_prompt.expect("failure prompt must be kept when failures_file is set"),
                                 "response": tw.response_text,
                                 "reasoning": tw.reasoning_text,
                             });
@@ -2163,7 +2315,7 @@ async fn run_lineup_judgements(
                             writer.append(&line)?;
                         }
                         if resolved.verbose {
-                            let lineup_titles: Vec<&str> = slot.item_ids
+                            let lineup_titles: Vec<&str> = slot_ids
                                 .iter()
                                 .map(|&id| titles[id as usize].as_str())
                                 .collect();
@@ -2185,7 +2337,7 @@ async fn run_lineup_judgements(
                 Ok((Err(JudgementError::Fatal(msg)), ..)) => {
                     return Err(Error::Endpoint(msg));
                 }
-                Ok((Err(JudgementError::Failed(e)), _judge_id, judge_idx, finished_at)) => {
+                Ok((Err(JudgementError::Failed(e)), _hash, _saved_prompt, _judge_id, judge_idx, finished_at)) => {
                     let entry = &mut judge_last_finish[judge_idx];
                     if entry.is_none() || finished_at > entry.unwrap() {
                         *entry = Some(finished_at);
@@ -2198,7 +2350,13 @@ async fn run_lineup_judgements(
                         ));
                     }
                 }
-                Err(join_err) => propagate_join_error(join_err),
+                Err(_) => {
+                    propagate_worker_panic(
+                        &mut judge_workers[handle_judge_idx],
+                        &judge_queues[handle_judge_idx],
+                    )
+                    .await
+                }
             }
         }
 
@@ -2219,7 +2377,7 @@ async fn run_lineup_judgements(
             // skipped: a partial collection is not comparable to a full one.
             let aborted: usize = judge_aborted.iter().sum();
             total_judgements += calls_before_refit;
-            judgements_done += lineups.len() - aborted;
+            judgements_done += lineups_count - aborted;
             engine.record_edges(&refit_results);
             break;
         }
@@ -2232,21 +2390,21 @@ async fn run_lineup_judgements(
         }
 
         total_judgements += calls_before_refit;
-        judgements_done += lineups.len();
+        judgements_done += lineups_count;
 
         if resolved.verbose {
             reporter.line(&format!(
                 "  Completed: {} successful, {} failed ({} edges fed)",
-                calls_before_refit, lineups.len() - calls_before_refit, refit_results.len(),
+                calls_before_refit, lineups_count - calls_before_refit, refit_results.len(),
             ));
         }
 
-        if calls_before_refit == 0 && !lineups.is_empty() {
+        if calls_before_refit == 0 && lineups_count > 0 {
             reporter.line(&format!(
                 "Warning: all {} lineup judgements before refit {} failed. \
                  If your endpoint requires an API key, ensure it is set via \
                  --api-key or api_key_env in your config.",
-                lineups.len(), refits_run,
+                lineups_count, refits_run,
             ));
         }
 

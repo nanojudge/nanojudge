@@ -2,8 +2,6 @@
 ///
 /// Uses ghost player regularization and fractional wins from logprob-derived probabilities.
 /// Internal module — operates on pre-mapped `usize` indices, not caller IDs.
-use std::collections::BTreeMap;
-
 const CONVERGENCE_THRESHOLD: f64 = 1e-6;
 
 pub struct BradleyTerry {
@@ -11,8 +9,14 @@ pub struct BradleyTerry {
     num_items: usize,
     /// Total number of items including ghost player.
     total: usize,
-    /// Sparse fractional wins: wins_table[i] maps opponent index -> fractional wins of i over opponent.
-    wins_table: Vec<BTreeMap<usize, f64>>,
+    /// Symmetric per-item opponent list of `(opponent_idx, total_outcomes)` for
+    /// real-item matchups (`i != j`), sorted and coalesced by `opponent_idx`.
+    /// Precomputing `total_outcomes` avoids repeated map lookups during
+    /// iteration and avoids materializing a `num_items`-entry ghost row.
+    opponents: Vec<Vec<(usize, f64)>>,
+    /// Ghost-player regularization strength (each real item shares
+    /// `2 * ghost_strength` total outcomes with the ghost player).
+    ghost_strength: f64,
     /// Total wins per item (precomputed for efficiency).
     total_wins: Vec<f64>,
     /// Current scores (indices 0..num_items are real items, last is ghost).
@@ -51,58 +55,68 @@ impl BradleyTerry {
     ) -> Self {
         let ghost_idx = num_items;
         let total = num_items + 1; // real items + ghost
+        let ghost_strength = regularization_strength.max(0.0);
 
-        // Build sparse wins table
-        let mut wins_table: Vec<BTreeMap<usize, f64>> = (0..total).map(|_| BTreeMap::new()).collect();
+        let mut opponents: Vec<Vec<(usize, f64)>> = vec![Vec::new(); num_items];
+        let mut total_wins = vec![0.0; total];
 
         for &(i1, i2, prob, weight) in results {
             assert!(i1 < num_items, "item1 index {} out of range (num_items = {})", i1, num_items);
             assert!(i2 < num_items, "item2 index {} out of range (num_items = {})", i2, num_items);
             assert!(weight.is_finite() && weight >= 0.0, "edge weight must be finite and >= 0, got {}", weight);
 
-            *wins_table[i1].entry(i2).or_insert(0.0) += prob * weight;
-            *wins_table[i2].entry(i1).or_insert(0.0) += (1.0 - prob) * weight;
-        }
-
-        // Ghost player regularization (O(n) instead of O(n²))
-        if regularization_strength > 0.0 {
-            for i in 0..num_items {
-                *wins_table[i].entry(ghost_idx).or_insert(0.0) += regularization_strength;
-                *wins_table[ghost_idx].entry(i).or_insert(0.0) += regularization_strength;
+            if i1 == i2 || weight == 0.0 {
+                continue;
             }
+            total_wins[i1] += prob * weight;
+            total_wins[i2] += (1.0 - prob) * weight;
+            opponents[i1].push((i2, weight));
+            opponents[i2].push((i1, weight));
         }
 
-        // Precompute total wins per item
-        let mut total_wins = vec![0.0; total];
-        for i in 0..total {
-            let mut sum = 0.0;
-            for (&j, &w) in &wins_table[i] {
-                if j != i {
-                    sum += w;
+        // Coalesce repeated matchups per item so repeated edges cost one
+        // division per iteration instead of one per raw edge.
+        for adj in &mut opponents {
+            if adj.len() > 1 {
+                adj.sort_unstable_by_key(|&(j, _)| j);
+                let mut write = 0;
+                for read in 1..adj.len() {
+                    if adj[read].0 == adj[write].0 {
+                        adj[write].1 += adj[read].1;
+                    } else {
+                        write += 1;
+                        adj[write] = adj[read];
+                    }
                 }
+                adj.truncate(write + 1);
             }
-            total_wins[i] = sum;
+        }
+
+        // Ghost player regularization (O(n) without storing a ghost adjacency row).
+        if ghost_strength > 0.0 {
+            for w in total_wins.iter_mut().take(num_items) {
+                *w += ghost_strength;
+            }
+            total_wins[ghost_idx] = num_items as f64 * ghost_strength;
         }
 
         BradleyTerry {
             num_items,
             total,
-            wins_table,
+            opponents,
+            ghost_strength,
             total_wins,
             scores: vec![1.0; total],
         }
     }
 
-    fn get_wins(&self, i: usize, j: usize) -> f64 {
-        self.wins_table[i].get(&j).copied().unwrap_or(0.0)
-    }
+    fn run_iteration(&self, new_scores: &mut [f64]) {
+        let ghost_idx = self.num_items;
+        let ghost_score = self.scores[ghost_idx];
+        let ghost_outcomes = 2.0 * self.ghost_strength;
 
-    fn run_iteration(&mut self) {
-        let mut new_scores = vec![0.0; self.total];
-
-        for (i, new_score) in new_scores.iter_mut().enumerate() {
+        for (i, new_score) in new_scores.iter_mut().enumerate().take(self.num_items) {
             let total_wins_i = self.total_wins[i];
-
             if total_wins_i == 0.0 {
                 *new_score = 0.0;
                 continue;
@@ -111,37 +125,53 @@ impl BradleyTerry {
             let score_i = self.scores[i];
             let mut denominator = 0.0;
 
-            for (&j, &wins_i_to_j) in &self.wins_table[i] {
-                if j == i {
-                    continue;
+            for &(j, total_outcomes) in &self.opponents[i] {
+                let sum = score_i + self.scores[j];
+                if sum > 0.0 {
+                    denominator += total_outcomes / sum;
                 }
-
-                let score_j = self.scores[j];
-                let wins_j_to_i = self.get_wins(j, i);
-                let total_outcomes = wins_i_to_j + wins_j_to_i;
-
-                if total_outcomes > 0.0 && (score_i + score_j) > 0.0 {
-                    denominator += total_outcomes / (score_i + score_j);
+            }
+            if ghost_outcomes > 0.0 {
+                let sum = score_i + ghost_score;
+                if sum > 0.0 {
+                    denominator += ghost_outcomes / sum;
                 }
             }
 
             *new_score = if denominator > 0.0 {
                 total_wins_i / denominator
             } else {
-                self.scores[i]
+                score_i
             };
         }
 
-        self.scores = new_scores;
+        // Ghost player update: shares `2 * ghost_strength` outcomes with every real item.
+        let ghost_wins = self.total_wins[ghost_idx];
+        if ghost_wins == 0.0 {
+            new_scores[ghost_idx] = 0.0;
+        } else {
+            let mut denominator = 0.0;
+            for &score_j in &self.scores[..self.num_items] {
+                let sum = ghost_score + score_j;
+                if sum > 0.0 {
+                    denominator += ghost_outcomes / sum;
+                }
+            }
+            new_scores[ghost_idx] = if denominator > 0.0 {
+                ghost_wins / denominator
+            } else {
+                ghost_score
+            };
+        }
     }
 
     /// Normalize scores by dividing by the geometric mean.
     /// Items with 0 wins stay at 0 (standard BT behavior).
-    fn normalize_scores(&mut self) {
+    fn normalize_scores(scores: &mut [f64]) {
         let mut log_sum = 0.0;
         let mut non_zero_count = 0usize;
 
-        for &score in &self.scores {
+        for &score in scores.iter() {
             if score > 0.0 {
                 log_sum += score.ln();
                 non_zero_count += 1;
@@ -156,7 +186,7 @@ impl BradleyTerry {
         let geo_mean = log_geo_mean.exp();
 
         if geo_mean > 0.0 {
-            for score in &mut self.scores {
+            for score in scores.iter_mut() {
                 *score /= geo_mean;
             }
         }
@@ -164,17 +194,18 @@ impl BradleyTerry {
 
     /// Run iterative BT score calculation with early convergence stopping.
     pub fn calculate_scores(&mut self, iterations: usize) {
+        let mut next_scores = vec![0.0; self.total];
         for _ in 0..iterations {
-            let old_scores = self.scores.clone();
-            self.run_iteration();
-            self.normalize_scores();
+            self.run_iteration(&mut next_scores);
+            Self::normalize_scores(&mut next_scores);
 
-            let max_change = self
-                .scores
+            let max_change = next_scores
                 .iter()
-                .zip(old_scores.iter())
+                .zip(self.scores.iter())
                 .map(|(new, old)| (new - old).abs())
                 .fold(0.0_f64, f64::max);
+
+            std::mem::swap(&mut self.scores, &mut next_scores);
 
             if max_change < CONVERGENCE_THRESHOLD {
                 break;

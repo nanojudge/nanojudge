@@ -155,13 +155,52 @@ fn compute_selection_weights(
     SelectionWeightsOutput { weights, partition_log_confidence }
 }
 
-/// One standard normal sample, by the Box-Muller transform (avoids a
-/// dependency on `rand_distr`).
-fn standard_normal(rng: &mut rand::rngs::StdRng) -> f64 {
-    use rand::Rng;
-    let u1: f64 = rng.random::<f64>().max(f64::MIN_POSITIVE);
-    let u2: f64 = rng.random();
-    (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+/// Generates standard-normal samples via Box-Muller, caching the second output
+/// of each pair to halve `ln`/`sqrt`/trig work without adding `rand_distr`.
+struct NormalSampler {
+    spare: Option<f64>,
+}
+
+impl NormalSampler {
+    fn new() -> Self {
+        Self { spare: None }
+    }
+
+    fn sample(&mut self, rng: &mut rand::rngs::StdRng) -> f64 {
+        if let Some(z) = self.spare.take() {
+            return z;
+        }
+        use rand::Rng;
+        let u1: f64 = rng.random::<f64>().max(f64::MIN_POSITIVE);
+        let theta = std::f64::consts::TAU * rng.random::<f64>();
+        let radius = (-2.0 * u1.ln()).sqrt();
+        let (sin, cos) = theta.sin_cos();
+        self.spare = Some(radius * sin);
+        radius * cos
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TotalF64(f64);
+
+impl PartialEq for TotalF64 {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.total_cmp(&other.0).is_eq()
+    }
+}
+
+impl Eq for TotalF64 {}
+
+impl PartialOrd for TotalF64 {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for TotalF64 {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.total_cmp(&other.0)
+    }
 }
 
 /// Per-item chance of being among the `top_k` strongest when every item's
@@ -179,32 +218,40 @@ fn standard_normal(rng: &mut rand::rngs::StdRng) -> f64 {
 /// certainty.
 fn top_k_probabilities(means: &[f64], stds: &[f64], top_k: usize, draws: usize, seed: u64) -> Vec<f64> {
     use rand::SeedableRng;
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+
     let n = means.len();
     if top_k >= n {
         return vec![1.0; n];
     }
     let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+    let mut normal = NormalSampler::new();
     let mut totals = vec![0.0f64; n];
     let mut values = vec![0.0f64; n];
-    // The `top_k + 1` largest drawn values, descending. `top_k < n`, so there
-    // are always that many.
-    let mut strongest: Vec<f64> = Vec::with_capacity(n);
+    // Min-heap of the `top_k + 1` largest drawn values so we read both the
+    // `top_k`-th and `(top_k + 1)`-th bars without copying or partitioning all
+    // `n` values on every draw.
+    let mut top_heap: BinaryHeap<Reverse<TotalF64>> = BinaryHeap::with_capacity(top_k + 1);
     for _ in 0..draws {
+        top_heap.clear();
         for i in 0..n {
-            values[i] = means[i] + stds[i] * standard_normal(&mut rng);
+            let v = means[i] + stds[i] * normal.sample(&mut rng);
+            values[i] = v;
+            if top_heap.len() <= top_k {
+                top_heap.push(Reverse(TotalF64(v)));
+            } else if v.total_cmp(&top_heap.peek().expect("heap is non-empty").0.0).is_gt() {
+                *top_heap.peek_mut().expect("heap is non-empty") = Reverse(TotalF64(v));
+            }
         }
-        strongest.clear();
-        strongest.extend_from_slice(&values);
-        if top_k + 1 < n {
-            strongest.select_nth_unstable_by(top_k, |a, b| b.total_cmp(a));
-            strongest.truncate(top_k + 1);
-        }
-        strongest.sort_by(|a, b| b.total_cmp(a));
+        // `top_k >= 1` and `top_k < n` guarantee `top_heap.len() == top_k + 1 >= 2`.
+        let bar_k1 = top_heap.pop().expect("top_k + 1 >= 2").0.0;
+        let bar_k = top_heap.peek().expect("top_k >= 1").0.0;
         for i in 0..n {
             // The `top_k`-th strongest of the others: if item i's own drawn
             // value is among the top k of the full draw, the others' k-th
             // strongest is one place further down.
-            let bar = if values[i] >= strongest[top_k - 1] { strongest[top_k] } else { strongest[top_k - 1] };
+            let bar = if values[i] >= bar_k { bar_k1 } else { bar_k };
             totals[i] += if stds[i] <= 1e-12 {
                 // Degenerate point mass: strictly above the bar counts fully,
                 // exactly at it counts half, below counts nothing.

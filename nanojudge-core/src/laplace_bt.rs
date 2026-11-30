@@ -143,10 +143,41 @@ pub(crate) fn fit_linear(
 
     // Per-pairwise Newton weight w_c = wt·σ(1−σ), refreshed each Newton step.
     let mut w = vec![0.0; edges.len()];
+    let mut g = vec![0.0; dim];
+    let mut diag = vec![0.0; dim];
+    let mut candidate = vec![0.0; dim];
+
+    let apply_hessian = |w: &[f64], v: &[f64], out: &mut [f64]| {
+        for i in 0..num_items {
+            out[i] = theta_precision * v[i];
+        }
+        for idx in num_items..dim {
+            out[idx] = bias_precision * v[idx];
+        }
+        for (c, &(i, j, _p, k, s1, s2, _wt)) in edges.iter().enumerate() {
+            let b1 = bias_idx(k, s1 as usize);
+            let b2 = bias_idx(k, s2 as usize);
+            let mut uv = v[i] - v[j];
+            if let Some(b) = b1 { uv += v[b]; }
+            if let Some(b) = b2 { uv -= v[b]; }
+            let s = w[c] * uv;
+            out[i] += s;
+            out[j] -= s;
+            if let Some(b) = b1 { out[b] += s; }
+            if let Some(b) = b2 { out[b] -= s; }
+        }
+    };
 
     for _ in 0..max_iterations {
-        // Gradient g and the weights w_c at the current point.
-        let mut g = vec![0.0; dim];
+        // Gradient g, per-edge Newton weights w_c, and Hessian diagonal diag
+        // at the current point.
+        g.fill(0.0);
+        for d in diag.iter_mut().take(num_items) {
+            *d = theta_precision;
+        }
+        for d in diag.iter_mut().skip(num_items) {
+            *d = bias_precision;
+        }
         for (c, &(i, j, p, k, s1, s2, wt)) in edges.iter().enumerate() {
             let b1 = bias_idx(k, s1 as usize);
             let b2 = bias_idx(k, s2 as usize);
@@ -155,11 +186,20 @@ pub(crate) fn fit_linear(
             let d = phi[i] - phi[j] + g1 - g2;
             let s = sigmoid(d);
             let resid = wt * (p - s);
+            let wc = wt * s * (1.0 - s);
             g[i] += resid;
             g[j] -= resid;
-            if let Some(b) = b1 { g[b] += resid; }
-            if let Some(b) = b2 { g[b] -= resid; }
-            w[c] = wt * s * (1.0 - s);
+            diag[i] += wc;
+            diag[j] += wc;
+            if let Some(b) = b1 {
+                g[b] += resid;
+                diag[b] += wc;
+            }
+            if let Some(b) = b2 {
+                g[b] -= resid;
+                diag[b] += wc;
+            }
+            w[c] = wc;
         }
         for i in 0..num_items {
             g[i] -= theta_precision * phi[i];
@@ -173,40 +213,19 @@ pub(crate) fn fit_linear(
             break;
         }
 
-        // Negative-Hessian-vector product for Newton-CG.
-        let hessvec = |v: &[f64]| -> Vec<f64> {
-            let mut out = vec![0.0; dim];
-            for i in 0..num_items {
-                out[i] = theta_precision * v[i];
-            }
-            for idx in num_items..dim {
-                out[idx] = bias_precision * v[idx];
-            }
-            for (c, &(i, j, _p, k, s1, s2, _wt)) in edges.iter().enumerate() {
-                let b1 = bias_idx(k, s1 as usize);
-                let b2 = bias_idx(k, s2 as usize);
-                let mut uv = v[i] - v[j];
-                if let Some(b) = b1 { uv += v[b]; }
-                if let Some(b) = b2 { uv -= v[b]; }
-                let s = w[c] * uv;
-                out[i] += s;
-                out[j] -= s;
-                if let Some(b) = b1 { out[b] += s; }
-                if let Some(b) = b2 { out[b] -= s; }
-            }
-            out
-        };
-
-        let delta = conjugate_gradient(&hessvec, &g, dim, dim, 1e-10);
+        let hessvec = |v: &[f64], out: &mut [f64]| apply_hessian(&w, v, out);
+        let delta = preconditioned_conjugate_gradient(&hessvec, &g, &diag, dim, 1e-10);
 
         // Damped step: full Newton unless it lowers the log-posterior.
         let lp_current = log_posterior(&phi);
         let mut step = 1.0;
         let mut accepted = false;
         for _ in 0..30 {
-            let candidate: Vec<f64> = (0..dim).map(|m| phi[m] + step * delta[m]).collect();
+            for m in 0..dim {
+                candidate[m] = phi[m] + step * delta[m];
+            }
             if log_posterior(&candidate) >= lp_current {
-                phi = candidate;
+                std::mem::swap(&mut phi, &mut candidate);
                 accepted = true;
                 break;
             }
@@ -220,12 +239,11 @@ pub(crate) fn fit_linear(
     // Refresh the curvature at the final mode. Its diagonal is both the Jacobi
     // preconditioner for the covariance solves and a control variate for the
     // inverse-diagonal estimator.
-    let mut info = vec![0.0; dim];
-    for i in 0..num_items {
-        info[i] = theta_precision;
+    for d in diag.iter_mut().take(num_items) {
+        *d = theta_precision;
     }
-    for idx in num_items..dim {
-        info[idx] = bias_precision;
+    for d in diag.iter_mut().skip(num_items) {
+        *d = bias_precision;
     }
     for (c, &(i, j, _p, k, s1, s2, wt)) in edges.iter().enumerate() {
         let b1 = bias_idx(k, s1 as usize);
@@ -236,32 +254,16 @@ pub(crate) fn fit_linear(
         let s = sigmoid(d);
         let wc = wt * s * (1.0 - s);
         w[c] = wc;
-        info[i] += wc;
-        info[j] += wc;
-        if let Some(b) = b1 { info[b] += wc; }
-        if let Some(b) = b2 { info[b] += wc; }
+        diag[i] += wc;
+        diag[j] += wc;
+        if let Some(b) = b1 { diag[b] += wc; }
+        if let Some(b) = b2 { diag[b] += wc; }
     }
-    let final_hessvec = |v: &[f64]| -> Vec<f64> {
-        let mut out: Vec<f64> = info.iter().zip(v).map(|(&diagonal, &value)| diagonal * value).collect();
-        for (c, &(i, j, _p, k, s1, s2, _wt)) in edges.iter().enumerate() {
-            let b1 = bias_idx(k, s1 as usize);
-            let b2 = bias_idx(k, s2 as usize);
-            let mut uv = v[i] - v[j];
-            if let Some(b) = b1 { uv += v[b]; }
-            if let Some(b) = b2 { uv -= v[b]; }
-            let scaled = w[c] * uv;
-
-            out[i] += scaled - w[c] * v[i];
-            out[j] -= scaled + w[c] * v[j];
-            if let Some(b) = b1 { out[b] += scaled - w[c] * v[b]; }
-            if let Some(b) = b2 { out[b] -= scaled + w[c] * v[b]; }
-        }
-        out
-    };
+    let final_hessvec = |v: &[f64], out: &mut [f64]| apply_hessian(&w, v, out);
 
     let variances = estimate_transformed_inverse_diagonal(
         &final_hessvec,
-        &info,
+        &diag,
         num_items,
         VARIANCE_PROBES,
         VARIANCE_CG_MAX_ITERATIONS,
@@ -294,7 +296,7 @@ pub(crate) fn fit_linear(
 /// probe noise. Probe signs are deterministic, preserving the deterministic
 /// contract of Laplace inference.
 fn estimate_transformed_inverse_diagonal(
-    hessvec: &impl Fn(&[f64]) -> Vec<f64>,
+    hessvec: &impl Fn(&[f64], &mut [f64]),
     diagonal: &[f64],
     num_items: usize,
     probes: usize,
@@ -373,10 +375,11 @@ fn deterministic_probe_sign(probe: usize, index: usize) -> f64 {
     if value & 1 == 0 { -1.0 } else { 1.0 }
 }
 
-/// Jacobi-preconditioned CG with a relative residual tolerance and a fixed
-/// iteration cap. The cap makes each covariance probe O(#edges).
+/// Jacobi-preconditioned CG for `A x = b` with a relative residual tolerance
+/// and an iteration cap. Reuses one scratch buffer `ap` across iterations to
+/// avoid per-iteration allocations on large problems.
 fn preconditioned_conjugate_gradient(
-    hessvec: &impl Fn(&[f64]) -> Vec<f64>,
+    hessvec: &impl Fn(&[f64], &mut [f64]),
     b: &[f64],
     diagonal: &[f64],
     max_iter: usize,
@@ -389,6 +392,7 @@ fn preconditioned_conjugate_gradient(
     let mut r = b.to_vec();
     let mut z: Vec<f64> = r.iter().zip(diagonal).map(|(&value, &scale)| value / scale).collect();
     let mut p = z.clone();
+    let mut ap = vec![0.0; dim];
     let mut rz_old = dot(&r, &z);
     let target = relative_tol * dot(b, b).sqrt();
     if dot(&r, &r).sqrt() <= target || rz_old <= 0.0 {
@@ -396,7 +400,7 @@ fn preconditioned_conjugate_gradient(
     }
 
     for _ in 0..max_iter {
-        let ap = hessvec(&p);
+        hessvec(&p, &mut ap);
         let denom = dot(&p, &ap);
         if denom <= 0.0 {
             break;
@@ -421,49 +425,6 @@ fn preconditioned_conjugate_gradient(
             p[index] = z[index] + beta * p[index];
         }
         rz_old = rz_new;
-    }
-    x
-}
-
-/// Conjugate gradient solve of `A x = b` for a symmetric positive-definite `A`
-/// supplied only as a matrix-vector product `hessvec`. Returns `x`.
-fn conjugate_gradient(
-    hessvec: &impl Fn(&[f64]) -> Vec<f64>,
-    b: &[f64],
-    dim: usize,
-    max_iter: usize,
-    tol: f64,
-) -> Vec<f64> {
-    let dot = |a: &[f64], b: &[f64]| -> f64 { a.iter().zip(b).map(|(x, y)| x * y).sum() };
-
-    let mut x = vec![0.0; dim];
-    let mut r = b.to_vec(); // r = b − A·0 = b
-    let mut p = r.clone();
-    let mut rs_old = dot(&r, &r);
-    if rs_old.sqrt() < tol {
-        return x;
-    }
-
-    for _ in 0..max_iter {
-        let ap = hessvec(&p);
-        let denom = dot(&p, &ap);
-        if denom <= 0.0 {
-            break; // not positive-definite along p (shouldn't happen with priors)
-        }
-        let alpha = rs_old / denom;
-        for i in 0..dim {
-            x[i] += alpha * p[i];
-            r[i] -= alpha * ap[i];
-        }
-        let rs_new = dot(&r, &r);
-        if rs_new.sqrt() < tol {
-            break;
-        }
-        let beta = rs_new / rs_old;
-        for i in 0..dim {
-            p[i] = r[i] + beta * p[i];
-        }
-        rs_old = rs_new;
     }
     x
 }
@@ -525,10 +486,10 @@ mod tests {
             [0.5, -0.3, 0.6, 2.0],
         ];
         let diagonal = [4.0, 3.0, 2.5, 2.0];
-        let hessvec = |v: &[f64]| -> Vec<f64> {
-            matrix.iter()
-                .map(|row| row.iter().zip(v).map(|(a, b)| a * b).sum())
-                .collect()
+        let hessvec = |v: &[f64], out: &mut [f64]| {
+            for (dst, row) in out.iter_mut().zip(matrix.iter()) {
+                *dst = row.iter().zip(v).map(|(a, b)| a * b).sum();
+            }
         };
 
         let estimated = estimate_transformed_inverse_diagonal(&hessvec, &diagonal, 3, 4096, 4, 1e-12);
@@ -540,7 +501,7 @@ mod tests {
             let mut rhs = vec![0.0; 4];
             rhs[coordinate] = 1.0;
             mean_center_prefix(&mut rhs, 3);
-            let mut solution = conjugate_gradient(&hessvec, &rhs, 4, 4, 1e-14);
+            let mut solution = preconditioned_conjugate_gradient(&hessvec, &rhs, &diagonal, 4, 1e-14);
             mean_center_prefix(&mut solution, 3);
             exact.push(solution[coordinate]);
         }
