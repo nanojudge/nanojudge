@@ -1523,7 +1523,7 @@ async fn run_pairwise_judgements(
                 provider: base_config.provider.clone(),
                 request_timeout: base_config.request_timeout,
             });
-            let texts = texts.clone();
+            let titles = titles.clone();
             let (a, b) = (*id_a as usize, *id_b as usize);
             let slot = Slot::new(vec![*id_a, *id_b], build_prompt(
                 &template,
@@ -1554,8 +1554,8 @@ async fn run_pairwise_judgements(
                         &client,
                         &llm_config,
                         &prompt,
-                        &texts[a],
-                        &texts[b],
+                        &titles[a],
+                        &titles[b],
                         min_logprob_coverage,
                         max_retries,
                         verbose,
@@ -3222,5 +3222,93 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, Error::Io(_)), "{err:?}");
         assert!(!judgements_path.exists());
+    }
+
+    #[tokio::test]
+    async fn test_pairwise_retry_log_uses_item_titles_not_body_text() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        struct CaptureReporter(std::sync::Mutex<Vec<String>>);
+        impl Reporter for CaptureReporter {
+            fn line(&self, msg: &str) {
+                self.0.lock().unwrap().push(msg.to_string());
+            }
+            fn raw(&self, text: &str) {
+                self.0.lock().unwrap().push(text.to_string());
+            }
+        }
+
+        let requests = Arc::new(AtomicUsize::new(0));
+        let requests_server = requests.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let req_num = requests_server.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let _ = stream.read(&mut buf).await;
+                    let resp = if req_num == 0 {
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nboom"
+                            .to_string()
+                    } else {
+                        let body = serde_json::json!({
+                            "choices": [{"message": {"content": "Verdict: Option 1"}, "finish_reason": "stop"}],
+                            "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    };
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let req = RankRequest {
+            items: vec![
+                Item::new("Alpha Title", "SECRET_ALPHA_BODY"),
+                Item::new("Beta Title", "SECRET_BETA_BODY"),
+            ],
+            criteria: vec!["Which is better?".into()],
+            config: config::NanojudgeConfig {
+                logprobs: Some(false),
+                deliberation_enabled: Some(false),
+                judgements_per_item: Some(1),
+                retries: Some(1),
+                verbose: Some(true),
+                judge: Some(vec![config::JudgeConfig {
+                    endpoint: format!("http://127.0.0.1:{port}"),
+                    model: "mock-judge".into(),
+                    temperature: Some(0.0),
+                    reasoning_effort: Some("none".into()),
+                    concurrency: Some(1),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+            skip_probe: true,
+            ..Default::default()
+        };
+
+        let reporter = Arc::new(CaptureReporter(std::sync::Mutex::new(Vec::new())));
+        let _out = run_request(req, Arc::new(AtomicBool::new(false)), reporter.clone())
+            .await
+            .unwrap();
+        server.abort();
+
+        let lines = reporter.0.lock().unwrap();
+        let retry_line = lines
+            .iter()
+            .find(|l| l.contains("Retry 1/1"))
+            .unwrap_or_else(|| panic!("expected a retry log line, got: {lines:?}"));
+        assert!(retry_line.contains("Alpha Title") && retry_line.contains("Beta Title"), "{retry_line}");
+        assert!(!retry_line.contains("SECRET_ALPHA_BODY"), "{retry_line}");
+        assert!(!retry_line.contains("SECRET_BETA_BODY"), "{retry_line}");
     }
 }
