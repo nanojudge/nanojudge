@@ -39,8 +39,8 @@ struct SingleResult {
     prompt_tokens: u64,
     completion_tokens: u64,
     response_len_chars: usize,
-    verdict_option: Option<usize>, // 0 = Option 1 wins, 1 = Option 2 wins
-    parseable: bool,
+    /// Parsed `[P(Option 1), P(Option 2)]`; `None` on parse failure or HTTP error.
+    category_probs: Option<[f64; 2]>,
     http_error: bool,
     prompt_text: String,
     response_text: String,
@@ -74,7 +74,10 @@ pub struct BenchmarkReport {
     pub parseable_count: usize,
     pub non_http_count: usize,
     pub avg_response_chars: f64,
-    pub verdict_counts: [usize; 2],
+    pub logprobs: bool,
+    /// Sum of `[P(Option 1), P(Option 2)]` across all parseable judgements
+    /// (exact integer win counts when logprobs are disabled).
+    pub verdict_weights: [f64; 2],
     pub log_filename: Option<String>,
 }
 
@@ -83,8 +86,7 @@ pub fn print_report(report: &BenchmarkReport) {
     let total_tokens = report.total_prompt_tokens + report.total_completion_tokens;
     let has_token_data = total_tokens > 0;
     let verdict_labels = ["Option 1", "Option 2"];
-    let option1_wins = report.verdict_counts[0];
-    let verdicts_with_winner = report.verdict_counts[0] + report.verdict_counts[1];
+    let total_verdict_weight: f64 = report.verdict_weights.iter().sum();
 
     println!("── Throughput ──────────────────────────────────");
     println!("Judgements/sec:       {:.2}", report.judgements_per_sec);
@@ -127,11 +129,14 @@ pub fn print_report(report: &BenchmarkReport) {
 
     println!();
     println!("── Verdict Distribution ────────────────────────");
-    let total_verdicts: usize = report.verdict_counts.iter().sum();
-    if total_verdicts > 0 {
+    if total_verdict_weight > 0.0 {
         for (i, label) in verdict_labels.iter().enumerate() {
-            let pct = report.verdict_counts[i] as f64 / total_verdicts as f64 * 100.0;
-            println!("{}: {:>5.1}%  ({})", label, pct, report.verdict_counts[i]);
+            let pct = report.verdict_weights[i] / total_verdict_weight * 100.0;
+            if report.logprobs {
+                println!("{}: {:>5.1}%  ({:.1})", label, pct, report.verdict_weights[i]);
+            } else {
+                println!("{}: {:>5.1}%  ({:.0})", label, pct, report.verdict_weights[i]);
+            }
         }
     } else {
         println!("(No parseable verdicts)");
@@ -139,8 +144,11 @@ pub fn print_report(report: &BenchmarkReport) {
 
     println!();
     println!("── Positional Bias ─────────────────────────────");
-    if verdicts_with_winner > 0 {
-        println!("Option 1 win rate:     {:.1}%", option1_wins as f64 / verdicts_with_winner as f64 * 100.0);
+    if total_verdict_weight > 0.0 {
+        println!(
+            "Option 1 win rate:     {:.1}%",
+            report.verdict_weights[0] / total_verdict_weight * 100.0,
+        );
     } else {
         println!("(Insufficient data for positional bias)");
     }
@@ -556,11 +564,7 @@ pub async fn run_benchmark(
                         prompt_tokens,
                         completion_tokens,
                         response_len_chars: reply.content.as_ref().map_or(0, |c| c.len()),
-                        verdict_option: parse_result.category_probs.map(|probs| {
-                            // The judge's verdict is the higher-weight option.
-                            if probs[0] >= probs[1] { 0 } else { 1 }
-                        }),
-                        parseable: parse_result.category_probs.is_some(),
+                        category_probs: parse_result.category_probs,
                         http_error: false,
                         prompt_text: prompt,
                         response_text: reply.content.unwrap_or_else(|| "[NO CONTENT: endpoint returned null]".to_string()),
@@ -577,8 +581,7 @@ pub async fn run_benchmark(
                         prompt_tokens: 0,
                         completion_tokens: 0,
                         response_len_chars: 0,
-                        verdict_option: None,
-                        parseable: false,
+                        category_probs: None,
                         http_error: true,
                         prompt_text: prompt,
                         response_text: format!("[HTTP ERROR: {e}]"),
@@ -683,14 +686,15 @@ pub async fn run_benchmark(
 
     // Reliability
     let http_errors = all_results.iter().filter(|r| r.http_error).count();
-    let parseable_count = all_results.iter().filter(|r| r.parseable).count();
+    let parseable_count = all_results.iter().filter(|r| r.category_probs.is_some()).count();
     let non_http_count = all_results.len() - http_errors;
 
     // Verdict distribution (Option 1 / Option 2)
-    let mut verdict_counts = [0usize; 2];
+    let mut verdict_weights = [0.0f64; 2];
     for r in &all_results {
-        if let Some(option) = r.verdict_option {
-            verdict_counts[option] += 1;
+        if let Some(probs) = r.category_probs {
+            verdict_weights[0] += probs[0];
+            verdict_weights[1] += probs[1];
         }
     }
 
@@ -735,7 +739,6 @@ pub async fn run_benchmark(
 
         let (mut file, log_path) = create_unique_log_file(dir, display_name, &timestamp)?;
         let log_display = log_path.display().to_string();
-        let verdict_names = ["Option 1", "Option 2"];
 
         let write_err = |e: std::io::Error| Error::Io(format!("Failed to write log file {log_display}: {e}"));
         writeln!(file, "NanoJudge Benchmark Log").map_err(write_err)?;
@@ -752,10 +755,16 @@ pub async fn run_benchmark(
                     judgement_num += 1;
                     let status = if result.http_error {
                         "HTTP ERROR".to_string()
-                    } else if result.parseable {
-                        match result.verdict_option {
-                            Some(v) if v < 2 => format!("PARSED (Verdict: {})", verdict_names[v]),
-                            _ => "PARSED (logprob-derived)".to_string(),
+                    } else if let Some(probs) = result.category_probs {
+                        if !llm_config.logprobs {
+                            let winner = if probs[0] > probs[1] { "Option 1" } else { "Option 2" };
+                            format!("PARSED (Verdict: {winner})")
+                        } else {
+                            format!(
+                                "PARSED (Option 1: {:.1}%, Option 2: {:.1}%)",
+                                probs[0] * 100.0,
+                                probs[1] * 100.0,
+                            )
                         }
                     } else {
                         "FAILED TO PARSE".to_string()
@@ -795,7 +804,8 @@ pub async fn run_benchmark(
         parseable_count,
         non_http_count,
         avg_response_chars,
-        verdict_counts,
+        logprobs: llm_config.logprobs,
+        verdict_weights,
         log_filename,
     })
 }
@@ -870,6 +880,8 @@ mod tests {
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].total_judgements, 2);
         assert_eq!(reports[0].parseable_count, 2);
+        assert!(!reports[0].logprobs);
+        assert_eq!(reports[0].verdict_weights, [2.0, 0.0]);
         assert_eq!(reports[0].log_filename, None);
 
         // log_dir: Some(dir) writes the log file inside that directory.
@@ -885,6 +897,7 @@ mod tests {
         assert!(log_file.contains("benchmark_mock-judge_"), "{log_file}");
         let content = std::fs::read_to_string(log_file).unwrap();
         assert!(content.contains("NanoJudge Benchmark Log"), "{content}");
+        assert!(content.contains("PARSED (Verdict: Option 1)"), "{content}");
 
         // Nonexistent log_dir fails fast with Error::Io.
         let err = run_request(
@@ -984,5 +997,56 @@ mod tests {
         assert_eq!(rev_n2, rev_o2);
         assert_eq!(rev_n1, fwd_n2);
         assert_eq!(rev_n2, fwd_n1);
+    }
+
+    fn mock_logprobs_body(p1: f64, p2: f64) -> String {
+        serde_json::json!({
+            "choices": [{
+                "message": {"content": "Verdict: Option 1"},
+                "logprobs": {
+                    "content": [
+                        {"token": "Verdict: Option ", "top_logprobs": [{"token": "Verdict: Option ", "logprob": 0.0}]},
+                        {"token": "1", "top_logprobs": [
+                            {"token": "1", "logprob": p1.ln()},
+                            {"token": "2", "logprob": p2.ln()}
+                        ]}
+                    ]
+                },
+                "finish_reason": "stop"
+            }],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 4}
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn test_benchmark_accumulates_soft_logprob_weights_and_ties() {
+        // Exact [0.5, 0.5] ties split evenly instead of counting as Option 1 wins.
+        let (endpoint, server) = spawn_mock_judge(mock_logprobs_body(0.5, 0.5)).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut req = mock_request(&endpoint, Some(dir.path().to_path_buf()));
+        req.config.logprobs = Some(true);
+        let reports = run_request(req, Arc::new(SilentReporter)).await.unwrap();
+        server.abort();
+
+        assert_eq!(reports[0].parseable_count, 2);
+        assert!(reports[0].logprobs);
+        assert!((reports[0].verdict_weights[0] - 1.0).abs() < 1e-9, "{:?}", reports[0].verdict_weights);
+        assert!((reports[0].verdict_weights[1] - 1.0).abs() < 1e-9, "{:?}", reports[0].verdict_weights);
+        let log_content = std::fs::read_to_string(reports[0].log_filename.as_deref().unwrap()).unwrap();
+        assert!(log_content.contains("PARSED (Option 1: 50.0%, Option 2: 50.0%)"), "{log_content}");
+
+        // Fractional [0.75, 0.25] probabilities accumulate soft weights (1.5 / 0.5 over 2 judgements).
+        let (endpoint, server) = spawn_mock_judge(mock_logprobs_body(0.75, 0.25)).await;
+        let mut req = mock_request(&endpoint, Some(dir.path().to_path_buf()));
+        req.config.logprobs = Some(true);
+        let reports = run_request(req, Arc::new(SilentReporter)).await.unwrap();
+        server.abort();
+
+        assert_eq!(reports[0].parseable_count, 2);
+        assert!((reports[0].verdict_weights[0] - 1.5).abs() < 1e-9, "{:?}", reports[0].verdict_weights);
+        assert!((reports[0].verdict_weights[1] - 0.5).abs() < 1e-9, "{:?}", reports[0].verdict_weights);
+        let log_content = std::fs::read_to_string(reports[0].log_filename.as_deref().unwrap()).unwrap();
+        assert!(log_content.contains("PARSED (Option 1: 75.0%, Option 2: 25.0%)"), "{log_content}");
     }
 }
