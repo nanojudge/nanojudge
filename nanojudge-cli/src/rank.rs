@@ -127,6 +127,17 @@ fn abort_remaining<T>(handles: impl Iterator<Item = (tokio::task::JoinHandle<T>,
     }
 }
 
+fn propagate_join_error<T>(
+    join_err: tokio::task::JoinError,
+    remaining: impl Iterator<Item = (tokio::task::JoinHandle<T>, usize, Slot)>,
+) -> ! {
+    abort_remaining(remaining);
+    if join_err.is_panic() {
+        std::panic::resume_unwind(join_err.into_panic());
+    }
+    panic!("Judgement task cancelled unexpectedly: {join_err}");
+}
+
 /// Whether a judge's repeated prompts reuse earlier results (see `ReuseCache`).
 fn reuses_results(judge: &ResolvedJudge, deliberation_enabled: bool, lineup_size: usize) -> bool {
     !deliberation_enabled
@@ -1755,12 +1766,7 @@ async fn run_pairwise_judgements(
                         ));
                     }
                 }
-                Err(e) => {
-                    failed_http += 1;
-                    if resolved.verbose {
-                        reporter.line(&format!("  Task panicked: {e}"));
-                    }
-                }
+                Err(join_err) => propagate_join_error(join_err, handles_iter.map(|(_, item)| item)),
             }
         }
 
@@ -2209,12 +2215,7 @@ async fn run_lineup_judgements(
                         ));
                     }
                 }
-                Err(e) => {
-                    failed_http += 1;
-                    if resolved.verbose {
-                        reporter.line(&format!("  Task panicked: {e}"));
-                    }
-                }
+                Err(join_err) => propagate_join_error(join_err, handles_iter.map(|(_, item)| item)),
             }
         }
 
@@ -3310,5 +3311,83 @@ mod tests {
         assert!(retry_line.contains("Alpha Title") && retry_line.contains("Beta Title"), "{retry_line}");
         assert!(!retry_line.contains("SECRET_ALPHA_BODY"), "{retry_line}");
         assert!(!retry_line.contains("SECRET_BETA_BODY"), "{retry_line}");
+    }
+
+    #[tokio::test]
+    async fn test_worker_task_panic_propagates_in_pairwise_and_lineup() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        struct PanicOnRetryReporter;
+        impl Reporter for PanicOnRetryReporter {
+            fn line(&self, msg: &str) {
+                if msg.contains("Retry 1/") {
+                    panic!("worker panic sentinel");
+                }
+            }
+            fn raw(&self, _text: &str) {}
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let _ = stream.read(&mut buf).await;
+                    let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nboom";
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        for lineup_size in [2usize, 3usize] {
+            let req = RankRequest {
+                items: vec![Item::from("alpha"), Item::from("beta"), Item::from("gamma")],
+                criteria: vec!["Which is better?".into()],
+                config: config::NanojudgeConfig {
+                    logprobs: Some(false),
+                    deliberation_enabled: Some(false),
+                    lineup_size: Some(lineup_size),
+                    judgements_per_item: Some(1),
+                    retries: Some(1),
+                    verbose: Some(true),
+                    judge: Some(vec![config::JudgeConfig {
+                        endpoint: format!("http://127.0.0.1:{port}"),
+                        model: "mock-judge".into(),
+                        temperature: Some(0.0),
+                        reasoning_effort: Some("none".into()),
+                        concurrency: Some(2),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                },
+                skip_probe: true,
+                ..Default::default()
+            };
+
+            let local = tokio::task::LocalSet::new();
+            let join_err = local
+                .run_until(async {
+                    tokio::task::spawn_local(run_request(
+                        req,
+                        Arc::new(AtomicBool::new(false)),
+                        Arc::new(PanicOnRetryReporter),
+                    ))
+                    .await
+                })
+                .await
+                .expect_err(&format!("lineup_size={lineup_size}: expected worker panic to propagate"));
+            assert!(join_err.is_panic(), "lineup_size={lineup_size}: {join_err}");
+            let payload = join_err.into_panic();
+            let msg = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("");
+            assert!(msg.contains("worker panic sentinel"), "lineup_size={lineup_size}: {msg:?}");
+        }
+
+        server.abort();
     }
 }
