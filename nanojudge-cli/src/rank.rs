@@ -825,32 +825,6 @@ async fn setup_run(
         }
     }
 
-    // Set up judgement saving if requested
-    let save_file = match resolved.save_successful_judgements.as_ref() {
-        Some(save_path) => {
-            let path = resolve_save_path(save_path, "judgements")?;
-            let writer = JsonlWriter::open(path)?;
-            if resolved.verbose {
-                reporter.line(&format!("Saving successful judgements to {}", writer.path.display()));
-            }
-            Some(writer)
-        }
-        None => None,
-    };
-
-    // Set up failure saving if requested
-    let failures_file = match resolved.save_failed_judgements.as_ref() {
-        Some(save_path) => {
-            let path = resolve_save_path(save_path, "failures")?;
-            let writer = JsonlWriter::open(path)?;
-            if resolved.verbose {
-                reporter.line(&format!("Saving failed judgements to {}", writer.path.display()));
-            }
-            Some(writer)
-        }
-        None => None,
-    };
-
     let judgement_distribution = resolved.judgement_distribution;
 
     // Top-heavy selection: when active, each interim scoring pass turns the
@@ -893,6 +867,43 @@ async fn setup_run(
         (Some(loaded), reuse)
     } else {
         (None, Vec::new())
+    };
+
+    // Resolve and open save files only after all startup validation (including
+    // --load-judgements) succeeds, so failed runs leave no empty files behind.
+    // Both paths are resolved before opening either so a bad failures path does
+    // not leave an orphaned judgements file.
+    let save_path = resolved
+        .save_successful_judgements
+        .as_deref()
+        .map(|p| resolve_save_path(p, "judgements"))
+        .transpose()?;
+    let failures_path = resolved
+        .save_failed_judgements
+        .as_deref()
+        .map(|p| resolve_save_path(p, "failures"))
+        .transpose()?;
+
+    let save_file = match save_path {
+        Some(path) => {
+            let writer = JsonlWriter::open(path)?;
+            if resolved.verbose {
+                reporter.line(&format!("Saving successful judgements to {}", writer.path.display()));
+            }
+            Some(writer)
+        }
+        None => None,
+    };
+
+    let failures_file = match failures_path {
+        Some(path) => {
+            let writer = JsonlWriter::open(path)?;
+            if resolved.verbose {
+                reporter.line(&format!("Saving failed judgements to {}", writer.path.display()));
+            }
+            Some(writer)
+        }
+        None => None,
     };
 
     // Scoring options are constant across refits apart from `selection_seed`,
@@ -3294,5 +3305,83 @@ mod tests {
         let err = prepare(rank_args, Arc::new(SilentReporter)).await.err().unwrap();
         assert!(matches!(err, Error::Input(_)), "{err:?}");
         assert!(err.to_string().contains("Criterion cannot be empty"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn test_save_files_not_created_when_startup_validation_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let judgements_path = dir.path().join("judgements.jsonl");
+        let failures_path = dir.path().join("failures.jsonl");
+
+        let make_req = |load_judgements: Option<PathBuf>,
+                        save_successful: Option<PathBuf>,
+                        save_failed: Option<PathBuf>| RankRequest {
+            items: vec![Item::from("alpha"), Item::from("beta")],
+            criteria: vec!["Which is better?".into()],
+            config: config::NanojudgeConfig {
+                logprobs: Some(false),
+                deliberation_enabled: Some(false),
+                judgements_per_item: Some(2),
+                save_successful_judgements: save_successful,
+                save_failed_judgements: save_failed,
+                judge: Some(vec![config::JudgeConfig {
+                    endpoint: "http://127.0.0.1:9".into(),
+                    model: "unused-judge".into(),
+                    temperature: Some(0.0),
+                    reasoning_effort: Some("none".into()),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+            load_judgements,
+            skip_probe: true,
+            ..Default::default()
+        };
+
+        // 1. Invalid --load-judgements (missing file) must not create save or failure files.
+        let err = run_request(
+            make_req(
+                Some(dir.path().join("missing.jsonl")),
+                Some(judgements_path.clone()),
+                Some(failures_path.clone()),
+            ),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(SilentReporter),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::Io(_)), "{err:?}");
+        assert!(!judgements_path.exists());
+        assert!(!failures_path.exists());
+
+        // 2. Passing the same nonexistent path to load and save must fail instead of creating it first.
+        let err = run_request(
+            make_req(
+                Some(judgements_path.clone()),
+                Some(judgements_path.clone()),
+                None,
+            ),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(SilentReporter),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::Io(_)), "{err:?}");
+        assert!(!judgements_path.exists());
+
+        // 3. Bad failures path (nonexistent parent dir) must not leave an empty judgements file behind.
+        let err = run_request(
+            make_req(
+                None,
+                Some(judgements_path.clone()),
+                Some(dir.path().join("no-such-dir/failures.jsonl")),
+            ),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(SilentReporter),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::Io(_)), "{err:?}");
+        assert!(!judgements_path.exists());
     }
 }
