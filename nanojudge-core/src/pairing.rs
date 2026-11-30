@@ -188,11 +188,16 @@ pub fn generate_uniform_pairings(
 /// when supplied, opponent gain integrates over that uncertainty
 /// (`calculate_integrated_info_gain`) instead of using the point estimates.
 ///
+/// `selection_coverage` is the proportional-fair coverage exponent used to
+/// decay each scheduled item's selection weight within the batch (`0.0`
+/// disables intra-batch decay).
+///
 /// # Panics
 ///
 /// Panics if `selection_weights`, `current_ratings`, `current_stds` (when
 /// supplied), `item1_edge_counts` or `edge_counts` length does not equal
-/// `item_ids` length, or if the total selection weight is not positive.
+/// `item_ids` length, if `selection_coverage` is not finite and `>= 0.0`, or
+/// if the total selection weight is not positive.
 #[allow(clippy::too_many_arguments)]
 pub fn generate_top_heavy_pairings(
     item_ids: &[i64],
@@ -203,6 +208,7 @@ pub fn generate_top_heavy_pairings(
     matchmaking_sharpness: f64,
     item1_edge_counts: &[usize],
     edge_counts: &[usize],
+    selection_coverage: f64,
 ) -> Vec<Pair> {
     let n = item_ids.len();
     assert_eq!(item1_edge_counts.len(), n, "item1_edge_counts length mismatch");
@@ -217,6 +223,7 @@ pub fn generate_top_heavy_pairings(
         matchmaking_sharpness,
         item1_edge_counts,
         edge_counts,
+        selection_coverage,
         &mut rng,
     );
     index_pairs.into_iter().map(|(a, b)| (item_ids[a], item_ids[b])).collect()
@@ -634,6 +641,56 @@ fn collect_live_window_candidates(
     );
 }
 
+/// Tracks top-heavy item-selection weights within a single batch as items are
+/// scheduled, scaling each selected item's weight by
+/// `(old_served / new_served)^selection_coverage` to mirror `scoring.rs`'s
+/// proportional-fair coverage pull.
+struct IntraBatchSelectionWeights {
+    weights: Vec<f64>,
+    coverage: f64,
+}
+
+impl IntraBatchSelectionWeights {
+    fn new(selection_weights: &[f64], selection_coverage: f64) -> Self {
+        assert!(
+            selection_coverage.is_finite() && selection_coverage >= 0.0,
+            "selection_coverage must be finite and >= 0.0, got {selection_coverage}"
+        );
+        let total: f64 = selection_weights.iter().sum();
+        assert!(
+            total.is_finite() && total > 0.0,
+            "top-heavy selection requires positive finite total item-selection weight"
+        );
+        // Normalize so the largest starting weight is 1.0: sampling is
+        // scale-invariant, and starting at 1.0 keeps tiny-scale weights from
+        // underflowing to zero when decayed.
+        let max_weight = selection_weights.iter().copied().fold(0.0_f64, f64::max);
+        let weights = selection_weights.iter().map(|&w| w / max_weight).collect();
+        Self {
+            weights,
+            coverage: selection_coverage,
+        }
+    }
+
+    fn select(&self, rng: &mut impl Rng) -> usize {
+        let total: f64 = self.weights.iter().sum();
+        assert!(total > 0.0, "top-heavy selection weights decayed to zero");
+        weighted_random_select(&self.weights, total, rng)
+    }
+
+    fn record_edges(&mut self, item: usize, edges_added: usize, local_edge_counts: &mut [usize]) {
+        let old_served = (local_edge_counts[item] as f64).max(1.0);
+        local_edge_counts[item] += edges_added;
+        if self.coverage == 0.0 || self.weights[item] <= 0.0 {
+            return;
+        }
+        let new_served = (local_edge_counts[item] as f64).max(1.0);
+        if new_served > old_served {
+            self.weights[item] *= (old_served / new_served).powf(self.coverage);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn generate_top_heavy_pairings_indexed(
     num_items: usize,
@@ -644,6 +701,7 @@ pub(crate) fn generate_top_heavy_pairings_indexed(
     matchmaking_sharpness: f64,
     item1_edge_counts: &[usize],
     edge_counts: &[usize],
+    selection_coverage: f64,
     rng: &mut StdRng,
 ) -> Vec<IndexedPair> {
     if num_items < 2 {
@@ -651,16 +709,14 @@ pub(crate) fn generate_top_heavy_pairings_indexed(
     }
     assert_eq!(selection_weights.len(), num_items, "selection_weights length mismatch");
     assert_eq!(current_ratings.len(), num_items, "current_ratings length mismatch");
+    assert_eq!(item1_edge_counts.len(), num_items, "item1_edge_counts length mismatch");
+    assert_eq!(edge_counts.len(), num_items, "edge_counts length mismatch");
     if let Some(stds) = current_stds {
         assert_eq!(stds.len(), num_items, "current_stds length mismatch");
     }
     let pairs_target = pairs_count;
 
-    let total_weight: f64 = selection_weights.iter().sum();
-    assert!(
-        total_weight > 0.0,
-        "top-heavy pairing requires positive total item-selection weight"
-    );
+    let mut local_weights = IntraBatchSelectionWeights::new(selection_weights, selection_coverage);
 
     // Sort items by rating ascending so each item1's opponent can be drawn from a
     // narrow rating window around it — the same info-gain matchmaking uniform
@@ -681,17 +737,19 @@ pub(crate) fn generate_top_heavy_pairings_indexed(
     let mut weights: Vec<f64> = Vec::with_capacity(OPPONENT_WINDOW_SIZE + 1);
 
     // Local mutable copies of caller-provided counters. Updated optimistically
-    // as positions are assigned within this call so later pairs balance against
-    // earlier ones. Discarded at function return — caller state is never mutated.
+    // as pairs are scheduled within this call so later pairs balance positions
+    // and proportional-fair coverage against earlier ones. Discarded at
+    // function return — caller state is never mutated.
     let mut local_first_counts: Vec<usize> = item1_edge_counts.to_vec();
     let mut local_edge_counts: Vec<usize> = edge_counts.to_vec();
 
     let mut pairs: Vec<IndexedPair> = Vec::with_capacity(pairs_target);
 
     for _ in 0..pairs_target {
-        // item1: sampled from the global selection weights, concentrating
-        // judgements on the contenders.
-        let item1 = weighted_random_select(selection_weights, total_weight, rng);
+        // item1: sampled from the selection weights, concentrating judgements
+        // on the contenders while backing off items already scheduled earlier
+        // in this batch.
+        let item1 = local_weights.select(rng);
         let item1_rating = current_ratings[item1];
         let pos1 = sorted_position[item1];
 
@@ -735,8 +793,8 @@ pub(crate) fn generate_top_heavy_pairings_indexed(
             pairs.push((item2, item1));
             local_first_counts[item2] += 1;
         }
-        local_edge_counts[item1] += 1;
-        local_edge_counts[item2] += 1;
+        local_weights.record_edges(item1, 1, &mut local_edge_counts);
+        local_weights.record_edges(item2, 1, &mut local_edge_counts);
     }
 
     pairs
@@ -1040,6 +1098,8 @@ pub(crate) fn generate_top_heavy_lineups_indexed(
     current_ratings: &[f64],
     current_stds: Option<&[f64]>,
     matchmaking_sharpness: f64,
+    edge_counts: &[usize],
+    selection_coverage: f64,
     rng: &mut StdRng,
 ) -> Vec<IndexedLineup> {
     if num_items < lineup_size {
@@ -1047,15 +1107,12 @@ pub(crate) fn generate_top_heavy_lineups_indexed(
     }
     assert_eq!(selection_weights.len(), num_items, "selection_weights length mismatch");
     assert_eq!(current_ratings.len(), num_items, "current_ratings length mismatch");
+    assert_eq!(edge_counts.len(), num_items, "edge_counts length mismatch");
     if let Some(stds) = current_stds {
         assert_eq!(stds.len(), num_items, "current_stds length mismatch");
     }
 
-    let total_weight: f64 = selection_weights.iter().sum();
-    assert!(
-        total_weight > 0.0,
-        "top-heavy lineup selection requires positive total item-selection weight"
-    );
+    let mut local_weights = IntraBatchSelectionWeights::new(selection_weights, selection_coverage);
 
     let mut sorted_pool: Vec<(usize, f64)> = (0..num_items)
         .map(|i| (i, current_ratings[i]))
@@ -1069,11 +1126,12 @@ pub(crate) fn generate_top_heavy_lineups_indexed(
     let half_w = OPPONENT_WINDOW_SIZE / 2;
     let n = num_items;
     let opponents_needed = lineup_size - 1;
+    let mut local_edge_counts: Vec<usize> = edge_counts.to_vec();
 
     let mut lineups: Vec<IndexedLineup> = Vec::with_capacity(lineups_count);
 
     for _ in 0..lineups_count {
-        let item1 = weighted_random_select(selection_weights, total_weight, rng);
+        let item1 = local_weights.select(rng);
         let item1_rating = current_ratings[item1];
         let pos1 = sorted_position[item1];
 
@@ -1125,6 +1183,9 @@ pub(crate) fn generate_top_heavy_lineups_indexed(
             let pos = candidates[selected];
             chosen[pos] = true;
             lineup.push(sorted_pool[pos].0);
+        }
+        for &item in &lineup {
+            local_weights.record_edges(item, opponents_needed, &mut local_edge_counts);
         }
         lineups.push(lineup);
     }
@@ -1522,7 +1583,7 @@ mod tests {
         let ratings: Vec<f64> = (0..10).map(|i| i as f64).collect();
         let zeros = vec![0usize; 10];
 
-        let pairs = generate_top_heavy_pairings(&item_ids, 5, &selection_weights, &ratings, None, 1.0, &zeros, &zeros);
+        let pairs = generate_top_heavy_pairings(&item_ids, 5, &selection_weights, &ratings, None, 1.0, &zeros, &zeros, 1.0);
         assert_eq!(pairs.len(), 5);
         for (a, b) in &pairs {
             assert_ne!(a, b);
@@ -1541,7 +1602,7 @@ mod tests {
         let ratings: Vec<f64> = (0..10).map(|i| if i < 3 { 5.0 } else { 0.0 }).collect();
         let zeros = vec![0usize; 10];
 
-        let pairs = generate_top_heavy_pairings(&item_ids, 200, &selection_weights, &ratings, None, 1.0, &zeros, &zeros);
+        let pairs = generate_top_heavy_pairings(&item_ids, 200, &selection_weights, &ratings, None, 1.0, &zeros, &zeros, 1.0);
         let mut appearances = [0usize; 10];
         for (a, b) in &pairs {
             appearances[*a as usize] += 1;
@@ -1562,7 +1623,7 @@ mod tests {
         let ratings: Vec<f64> = (0..10).map(|i| i as f64).collect();
         let zeros = vec![0usize; 10];
 
-        let pairs = generate_top_heavy_pairings(&item_ids, 2000, &selection_weights, &ratings, None, 1.0, &zeros, &zeros);
+        let pairs = generate_top_heavy_pairings(&item_ids, 2000, &selection_weights, &ratings, None, 1.0, &zeros, &zeros, 1.0);
         let mut total_gap = 0.0;
         for (a, b) in &pairs {
             total_gap += (ratings[*a as usize] - ratings[*b as usize]).abs();
@@ -1587,7 +1648,7 @@ mod tests {
 
         let mean_gap = |stds: Option<&[f64]>| -> f64 {
             let pairs = generate_top_heavy_pairings(
-                &item_ids, 2000, &selection_weights, &ratings, stds, 1.0, &zeros, &zeros,
+                &item_ids, 2000, &selection_weights, &ratings, stds, 1.0, &zeros, &zeros, 1.0,
             );
             let total: f64 = pairs.iter()
                 .map(|(a, b)| (ratings[*a as usize] - ratings[*b as usize]).abs())
@@ -1757,8 +1818,9 @@ mod tests {
     fn test_top_heavy_lineups_distinct_and_sized() {
         let selection_weights: Vec<f64> = (0..10).map(|i| if i < 3 { 0.8 } else { 0.05 }).collect();
         let ratings: Vec<f64> = (0..10).map(|i| i as f64).collect();
+        let zeros = vec![0usize; 10];
         let mut rng = make_rng(Some(3), crate::seed::SUBSYSTEM_PAIRING);
-        let lineups = generate_top_heavy_lineups_indexed(10, 5, 3, &selection_weights, &ratings, None, 1.0, &mut rng);
+        let lineups = generate_top_heavy_lineups_indexed(10, 5, 3, &selection_weights, &ratings, None, 1.0, &zeros, 1.0, &mut rng);
         assert_eq!(lineups.len(), 5);
         assert_lineups_distinct(&lineups, 3);
     }
@@ -1771,9 +1833,10 @@ mod tests {
             for num_items in [lineup_size, lineup_size + 1, 40] {
                 let selection_weights = vec![1.0; num_items];
                 let ratings: Vec<f64> = (0..num_items).map(|i| i as f64).collect();
+                let zeros = vec![0usize; num_items];
                 let mut rng = make_rng(Some(11), crate::seed::SUBSYSTEM_PAIRING);
                 let lineups = generate_top_heavy_lineups_indexed(
-                    num_items, 20, lineup_size, &selection_weights, &ratings, None, 1.0, &mut rng,
+                    num_items, 20, lineup_size, &selection_weights, &ratings, None, 1.0, &zeros, 1.0, &mut rng,
                 );
                 assert_eq!(
                     lineups.len(), 20,
@@ -1792,8 +1855,9 @@ mod tests {
         // out-appear the tail.
         let selection_weights: Vec<f64> = (0..12).map(|i| if i < 3 { 1.0 } else { 0.0001 }).collect();
         let ratings: Vec<f64> = (0..12).map(|i| if i < 3 { 5.0 } else { 0.0 }).collect();
+        let zeros = vec![0usize; 12];
         let mut rng = make_rng(Some(4), crate::seed::SUBSYSTEM_PAIRING);
-        let lineups = generate_top_heavy_lineups_indexed(12, 200, 3, &selection_weights, &ratings, None, 1.0, &mut rng);
+        let lineups = generate_top_heavy_lineups_indexed(12, 200, 3, &selection_weights, &ratings, None, 1.0, &zeros, 1.0, &mut rng);
         let mut appearances = [0usize; 12];
         for item in lineups.iter().flatten() {
             appearances[*item] += 1;
@@ -1819,7 +1883,7 @@ mod tests {
             );
             assert!(
                 generate_top_heavy_lineups_indexed(
-                    num_items, 4, lineup_size, &weights, &ratings, None, 1.0, &mut rng,
+                    num_items, 4, lineup_size, &weights, &ratings, None, 1.0, &edges, 1.0, &mut rng,
                 ).is_empty(),
                 "size {lineup_size}: top-heavy lineups should be empty with {num_items} items"
             );
@@ -1837,12 +1901,102 @@ mod tests {
         let ratings = vec![0.0, 1.0, 2.0];
         let zeros = vec![0usize; 3];
 
-        let pairs = generate_top_heavy_pairings(&item_ids, 5, &selection_weights, &ratings, None, 1.0, &zeros, &zeros);
+        let pairs = generate_top_heavy_pairings(&item_ids, 5, &selection_weights, &ratings, None, 1.0, &zeros, &zeros, 1.0);
         assert_eq!(pairs.len(), 5);
         for (a, b) in &pairs {
             assert_ne!(a, b);
             assert!(*a == 0 || *b == 0, "item 0 holds all selection weight; it must be in every pair");
         }
+    }
+
+    #[test]
+    fn test_intra_batch_selection_weights_exact_decay_and_zero_coverage_noop() {
+        // Starting from edge_counts = [4, 2] with weights [base_0 / 4^c, base_1 / 2^c],
+        // adding edges must preserve the exact proportional-fair weight ratio
+        // (normalized by the initial max weight).
+        let base = [10.0, 6.0];
+        let coverage = 1.5;
+        let initial_edges = [4usize, 2usize];
+        let initial_weights = [
+            base[0] / (initial_edges[0] as f64).powf(coverage),
+            base[1] / (initial_edges[1] as f64).powf(coverage),
+        ];
+        let max_initial = initial_weights[0].max(initial_weights[1]);
+
+        let mut tracker = IntraBatchSelectionWeights::new(&initial_weights, coverage);
+        let mut counts = initial_edges;
+        tracker.record_edges(0, 1, &mut counts);
+        tracker.record_edges(0, 1, &mut counts);
+        tracker.record_edges(1, 2, &mut counts);
+
+        assert_eq!(counts, [6, 4]);
+        let expected_0 = (base[0] / (6.0f64).powf(coverage)) / max_initial;
+        let expected_1 = (base[1] / (4.0f64).powf(coverage)) / max_initial;
+        assert!((tracker.weights[0] - expected_0).abs() < 1e-12);
+        assert!((tracker.weights[1] - expected_1).abs() < 1e-12);
+
+        // With coverage = 0.0, normalized weights stay untouched while edge counts still advance.
+        let mut noop = IntraBatchSelectionWeights::new(&initial_weights, 0.0);
+        let before_noop = noop.weights.clone();
+        let mut counts_noop = initial_edges;
+        noop.record_edges(0, 5, &mut counts_noop);
+        assert_eq!(counts_noop[0], 9);
+        assert_eq!(noop.weights, before_noop);
+    }
+
+    #[test]
+    fn test_top_heavy_intra_batch_coverage_balances_within_batch() {
+        // Two equal contenders (items 0 and 1) start at 2 edges vs 20 edges;
+        // item 0 therefore enters the batch with 10x the initial weight.
+        // Place items 0 and 1 in separate rating neighborhoods so each only
+        // pairs with its own local partner (0 with 2, 1 with 3). Without
+        // intra-batch coverage (0.0), item 0 dominates the entire batch; with
+        // coverage = 1.0, its weight decays as it catches up, giving item 1 a
+        // much larger share of the batch.
+        let ratings = vec![10.0, -10.0, 10.0, -10.0];
+        let weights = vec![0.5, 0.05, 0.0, 0.0];
+        let zeros = vec![0usize; 4];
+        let edges = vec![2, 20, 2, 2];
+
+        let item1_share = |coverage: f64| -> usize {
+            let mut rng = make_rng(Some(42), crate::seed::SUBSYSTEM_PAIRING);
+            let pairs = generate_top_heavy_pairings_indexed(
+                4, 200, &weights, &ratings, None, 1.0, &zeros, &edges, coverage, &mut rng,
+            );
+            pairs.iter().filter(|&&(a, b)| a == 1 || b == 1).count()
+        };
+
+        let static_picks = item1_share(0.0);
+        let dynamic_picks = item1_share(1.0);
+        assert!(
+            dynamic_picks > static_picks + 40,
+            "intra-batch coverage should raise item 1's share once item 0 catches up: static {static_picks}, dynamic {dynamic_picks}"
+        );
+    }
+
+    #[test]
+    fn test_top_heavy_lineups_intra_batch_coverage_balances_within_batch() {
+        // Same separated-neighborhood check for size-3 lineups: item 0 and its
+        // two neighbors (2, 3) sit at rating +10, while item 1 and its two
+        // neighbors (4, 5) sit at rating -10.
+        let ratings = vec![10.0, -10.0, 10.0, 10.0, -10.0, -10.0];
+        let weights = vec![0.5, 0.05, 0.0, 0.0, 0.0, 0.0];
+        let edges = vec![2, 20, 2, 2, 2, 2];
+
+        let item1_lineups = |coverage: f64| -> usize {
+            let mut rng = make_rng(Some(99), crate::seed::SUBSYSTEM_PAIRING);
+            let lineups = generate_top_heavy_lineups_indexed(
+                6, 150, 3, &weights, &ratings, None, 1.0, &edges, coverage, &mut rng,
+            );
+            lineups.iter().filter(|l| l.contains(&1)).count()
+        };
+
+        let static_picks = item1_lineups(0.0);
+        let dynamic_picks = item1_lineups(1.0);
+        assert!(
+            dynamic_picks > static_picks + 30,
+            "intra-batch lineup coverage should raise item 1's share once item 0 catches up: static {static_picks}, dynamic {dynamic_picks}"
+        );
     }
 
     #[test]

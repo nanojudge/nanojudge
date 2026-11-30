@@ -33,6 +33,11 @@ pub struct EngineConfig {
     /// uniform-mode matchmaking. Set it to the same value passed to
     /// `run_scoring` so pairing and scoring regularize alike.
     pub regularization_strength: f64,
+    /// Proportional-fair coverage exponent used to decay top-heavy selection
+    /// weights inside a batch as items are scheduled (`0.0` disables intra-batch
+    /// decay). Set it to the same value passed to
+    /// `ScoringOptions::selection_coverage`.
+    pub selection_coverage: f64,
     pub seed: Option<u64>,
 }
 
@@ -77,6 +82,7 @@ impl RankingEngine {
     /// - if `item_ids` contains a duplicate ID
     /// - if there are fewer than two items
     /// - if `config.regularization_strength` is not finite and `> 0.0`
+    /// - if `config.selection_coverage` is not finite and `>= 0.0`
     pub fn new(item_ids: &[i64], config: EngineConfig) -> Self {
         let id_map = IdMap::from_ids(item_ids);
         let num_items = id_map.len();
@@ -85,6 +91,11 @@ impl RankingEngine {
             config.regularization_strength.is_finite() && config.regularization_strength > 0.0,
             "regularization_strength must be finite and > 0.0, got {}",
             config.regularization_strength,
+        );
+        assert!(
+            config.selection_coverage.is_finite() && config.selection_coverage >= 0.0,
+            "selection_coverage must be finite and >= 0.0, got {}",
+            config.selection_coverage,
         );
 
         let rng = make_rng(config.seed, crate::seed::SUBSYSTEM_PAIRING);
@@ -161,6 +172,7 @@ impl RankingEngine {
                     self.config.matchmaking_sharpness,
                     &self.item1_edge_counts,
                     &self.edge_counts,
+                    self.config.selection_coverage,
                     &mut self.rng,
                 )
             }
@@ -211,6 +223,8 @@ impl RankingEngine {
                     &self.current_ratings,
                     self.current_stds.as_deref(),
                     self.config.matchmaking_sharpness,
+                    &self.edge_counts,
+                    self.config.selection_coverage,
                     &mut self.rng,
                 )
             }
@@ -404,6 +418,7 @@ mod tests {
             matchmaking_sharpness: 1.0,
             min_uniform_edges: 3,
             regularization_strength: 0.01,
+            selection_coverage: 1.0,
             seed: None,
         };
 
@@ -439,6 +454,7 @@ mod tests {
             matchmaking_sharpness: 1.0,
             min_uniform_edges: 2,
             regularization_strength: 0.01,
+            selection_coverage: 1.0,
             seed: Some(7),
         };
         let mut engine = RankingEngine::new(&item_ids, config);
@@ -457,6 +473,7 @@ mod tests {
             matchmaking_sharpness: 1.0,
             min_uniform_edges: 1,
             regularization_strength: 0.01,
+            selection_coverage: 1.0,
             seed: Some(11),
         };
         let mut engine = RankingEngine::new(&item_ids, config);
@@ -479,6 +496,7 @@ mod tests {
             matchmaking_sharpness: 1.0,
             min_uniform_edges: 2,
             regularization_strength: 0.01,
+            selection_coverage: 1.0,
             seed: Some(13),
         };
         let mut engine = RankingEngine::new(&item_ids, config);
@@ -509,6 +527,7 @@ mod tests {
             matchmaking_sharpness: 1.0,
             min_uniform_edges: 3,
             regularization_strength: 0.01,
+            selection_coverage: 1.0,
             seed: None,
         };
         let mut engine = RankingEngine::new(&item_ids, config);
@@ -534,6 +553,7 @@ mod tests {
             matchmaking_sharpness: 1.0,
             min_uniform_edges: 3,
             regularization_strength: 0.01,
+            selection_coverage: 1.0,
             seed: None,
         };
         let mut engine = RankingEngine::new(&[1, 2, 3], config);
@@ -548,6 +568,7 @@ mod tests {
             matchmaking_sharpness: 1.0,
             min_uniform_edges: 3,
             regularization_strength: 0.01,
+            selection_coverage: 1.0,
             seed: None,
         };
         let _ = RankingEngine::new(&[1], config);
@@ -564,6 +585,7 @@ mod tests {
             matchmaking_sharpness: 1.0,
             min_uniform_edges: 3,
             regularization_strength: 0.01,
+            selection_coverage: 1.0,
             seed: None,
         };
         let mut engine = RankingEngine::new(&item_ids, config);
@@ -579,6 +601,7 @@ mod tests {
             matchmaking_sharpness: 1.0,
             min_uniform_edges: 3,
             regularization_strength: 0.01,
+            selection_coverage: 1.0,
             seed: None,
         };
         let mut engine = RankingEngine::new(&item_ids, config);
@@ -597,6 +620,7 @@ mod tests {
             matchmaking_sharpness: 1.0,
             min_uniform_edges: 3,
             regularization_strength: 0.01,
+            selection_coverage: 1.0,
             seed: None,
         };
 
@@ -633,6 +657,7 @@ mod tests {
             matchmaking_sharpness: 1.0,
             min_uniform_edges: 3,
             regularization_strength: 0.01,
+            selection_coverage: 1.0,
             seed: None,
         };
         let _ = RankingEngine::new(&[1, 2, 1], config);
@@ -646,6 +671,21 @@ mod tests {
             matchmaking_sharpness: 1.0,
             min_uniform_edges: 3,
             regularization_strength: 0.0,
+            selection_coverage: 1.0,
+            seed: None,
+        };
+        let _ = RankingEngine::new(&[1, 2], config);
+    }
+
+    #[test]
+    #[should_panic(expected = "selection_coverage")]
+    fn test_engine_rejects_negative_selection_coverage() {
+        let config = EngineConfig {
+            judgement_distribution: JudgementDistribution::TopHeavy,
+            matchmaking_sharpness: 1.0,
+            min_uniform_edges: 2,
+            regularization_strength: 0.01,
+            selection_coverage: -0.5,
             seed: None,
         };
         let _ = RankingEngine::new(&[1, 2], config);
@@ -658,6 +698,7 @@ mod tests {
             matchmaking_sharpness: 1.0,
             min_uniform_edges: 3,
             regularization_strength: 0.01,
+            selection_coverage: 1.0,
             seed: None,
         };
         let mut engine = RankingEngine::new(&[10, 20], config);

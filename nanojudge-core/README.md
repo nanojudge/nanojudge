@@ -63,6 +63,7 @@ let config = EngineConfig {
     matchmaking_sharpness: 1.0,
     min_uniform_edges: 2,
     regularization_strength: 0.01,
+    selection_coverage: 1.0,
     seed: None, // Some(n) for reproducible pairing
 };
 

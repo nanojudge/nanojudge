@@ -804,6 +804,7 @@ async fn setup_run(
         matchmaking_sharpness: resolved.matchmaking_sharpness,
         min_uniform_edges: resolved.min_uniform_edges,
         regularization_strength: resolved.regularization_strength,
+        selection_coverage: resolved.selection_coverage,
         seed: resolved.seed,
     };
     let mut engine = RankingEngine::new(&item_ids, engine_config);
@@ -2466,6 +2467,7 @@ mod tests {
             matchmaking_sharpness: 1.0,
             min_uniform_edges: 1,
             regularization_strength: 0.1,
+            selection_coverage: 1.0,
             seed: Some(0),
         })
     }
