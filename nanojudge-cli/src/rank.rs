@@ -736,9 +736,12 @@ async fn setup_run(
     }
 
     // Weight-0 judges only contribute prior data; they send no requests.
+    // Collect into a Vec before awaiting so the filter closure is not held
+    // across the .await (which makes the returned future !Send for tokio::spawn).
     if !skip_probe {
+        let active_judges: Vec<&ResolvedJudge> = judges.iter().filter(|j| j.weight > 0.0).collect();
         crate::probe::check_judges(
-            judges.iter().filter(|j| j.weight > 0.0),
+            active_judges,
             probe_records_path.as_deref(),
             reporter.as_ref(),
         )
@@ -3345,18 +3348,13 @@ mod tests {
                 ..Default::default()
             };
 
-            let local = tokio::task::LocalSet::new();
-            let join_err = local
-                .run_until(async {
-                    tokio::task::spawn_local(run_request(
-                        req,
-                        Arc::new(AtomicBool::new(false)),
-                        Arc::new(PanicOnRetryReporter),
-                    ))
-                    .await
-                })
-                .await
-                .expect_err(&format!("lineup_size={lineup_size}: expected worker panic to propagate"));
+            let join_err = tokio::spawn(run_request(
+                req,
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(PanicOnRetryReporter),
+            ))
+            .await
+            .expect_err(&format!("lineup_size={lineup_size}: expected worker panic to propagate"));
             assert!(join_err.is_panic(), "lineup_size={lineup_size}: {join_err}");
             let payload = join_err.into_panic();
             let msg = payload
