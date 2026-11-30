@@ -196,8 +196,9 @@ pub fn generate_uniform_pairings(
 ///
 /// Panics if `selection_weights`, `current_ratings`, `current_stds` (when
 /// supplied), `item1_edge_counts` or `edge_counts` length does not equal
-/// `item_ids` length, if `selection_coverage` is not finite and `>= 0.0`, or
-/// if the total selection weight is not positive.
+/// `item_ids` length, if `selection_coverage` is not finite and `>= 0.0`, if
+/// any entry of `selection_weights` is negative or non-finite, or if the
+/// total selection weight is not positive.
 #[allow(clippy::too_many_arguments)]
 pub fn generate_top_heavy_pairings(
     item_ids: &[i64],
@@ -645,8 +646,18 @@ fn collect_live_window_candidates(
 /// scheduled, scaling each selected item's weight by
 /// `(old_served / new_served)^selection_coverage` to mirror `scoring.rs`'s
 /// proportional-fair coverage pull.
+///
+/// Backed by a 1-based binary segment tree so both weighted sampling (`select`)
+/// and per-item decay (`record_edges`) run in `O(log N)` time — keeping large
+/// runs (100k+ items) at `O(N log N)` per batch instead of `O(N²)`. Every
+/// internal node is recomputed from its two non-negative children on update, so
+/// totals stay exact without subtraction drift or catastrophic cancellation.
 struct IntraBatchSelectionWeights {
-    weights: Vec<f64>,
+    /// Heap-indexed binary tree of length `2 * leaf_offset`: item leaves live
+    /// at `leaf_offset..leaf_offset + n` (unused padding leaves stay `0.0`),
+    /// and `tree[1]` holds the exact total weight.
+    tree: Vec<f64>,
+    leaf_offset: usize,
     coverage: f64,
 }
 
@@ -656,38 +667,76 @@ impl IntraBatchSelectionWeights {
             selection_coverage.is_finite() && selection_coverage >= 0.0,
             "selection_coverage must be finite and >= 0.0, got {selection_coverage}"
         );
-        let total: f64 = selection_weights.iter().sum();
         assert!(
-            total.is_finite() && total > 0.0,
-            "top-heavy selection requires positive finite total item-selection weight"
+            selection_weights.iter().all(|&w| w.is_finite() && w >= 0.0),
+            "top-heavy selection weights must be finite and non-negative"
+        );
+        let max_weight = selection_weights.iter().copied().fold(0.0_f64, f64::max);
+        assert!(
+            max_weight > 0.0,
+            "top-heavy selection requires positive total item-selection weight"
         );
         // Normalize so the largest starting weight is 1.0: sampling is
         // scale-invariant, and starting at 1.0 keeps tiny-scale weights from
         // underflowing to zero when decayed.
-        let max_weight = selection_weights.iter().copied().fold(0.0_f64, f64::max);
-        let weights = selection_weights.iter().map(|&w| w / max_weight).collect();
+        let leaf_offset = selection_weights.len().next_power_of_two();
+        let mut tree = vec![0.0_f64; leaf_offset * 2];
+        for (i, &w) in selection_weights.iter().enumerate() {
+            tree[leaf_offset + i] = w / max_weight;
+        }
+        for node in (1..leaf_offset).rev() {
+            tree[node] = tree[node << 1] + tree[(node << 1) | 1];
+        }
         Self {
-            weights,
+            tree,
+            leaf_offset,
             coverage: selection_coverage,
         }
     }
 
     fn select(&self, rng: &mut impl Rng) -> usize {
-        let total: f64 = self.weights.iter().sum();
+        let total = self.tree[1];
         assert!(total > 0.0, "top-heavy selection weights decayed to zero");
-        weighted_random_select(&self.weights, total, rng)
+        let mut r = rng.random::<f64>() * total;
+        let mut node = 1;
+        while node < self.leaf_offset {
+            let left = node << 1;
+            let right = left | 1;
+            let left_sum = self.tree[left];
+            // Descend right only when `r` clears the left subtree AND the right
+            // subtree has positive mass. Because `tree[node] > 0` holds at the
+            // root and is preserved by this branch, we can never land on a
+            // zero-weight leaf or an out-of-bounds padding slot.
+            if r >= left_sum && self.tree[right] > 0.0 {
+                r -= left_sum;
+                node = right;
+            } else {
+                node = left;
+            }
+        }
+        node - self.leaf_offset
     }
 
     fn record_edges(&mut self, item: usize, edges_added: usize, local_edge_counts: &mut [usize]) {
         let old_served = (local_edge_counts[item] as f64).max(1.0);
         local_edge_counts[item] += edges_added;
-        if self.coverage == 0.0 || self.weights[item] <= 0.0 {
+        let mut node = self.leaf_offset + item;
+        if self.coverage == 0.0 || self.tree[node] <= 0.0 {
             return;
         }
         let new_served = (local_edge_counts[item] as f64).max(1.0);
         if new_served > old_served {
-            self.weights[item] *= (old_served / new_served).powf(self.coverage);
+            self.tree[node] *= (old_served / new_served).powf(self.coverage);
+            while node > 1 {
+                node >>= 1;
+                self.tree[node] = self.tree[node << 1] + self.tree[(node << 1) | 1];
+            }
         }
+    }
+
+    #[cfg(test)]
+    fn weight(&self, item: usize) -> f64 {
+        self.tree[self.leaf_offset + item]
     }
 }
 
@@ -1123,10 +1172,17 @@ pub(crate) fn generate_top_heavy_lineups_indexed(
         sorted_position[item] = pos;
     }
 
+    // The fixed half-window always holds at least `min(half_w, n - 1)` distinct
+    // opponents around `pos1`; with `n >= lineup_size <= MAX_LINEUP_SIZE`, one
+    // window scan always supplies every opponent the lineup needs.
+    const _: () = assert!(OPPONENT_WINDOW_SIZE / 2 >= MAX_LINEUP_SIZE - 1);
+
     let half_w = OPPONENT_WINDOW_SIZE / 2;
     let n = num_items;
     let opponents_needed = lineup_size - 1;
     let mut local_edge_counts: Vec<usize> = edge_counts.to_vec();
+    let mut candidates: Vec<usize> = Vec::with_capacity(OPPONENT_WINDOW_SIZE + 1);
+    let mut weights: Vec<f64> = Vec::with_capacity(OPPONENT_WINDOW_SIZE + 1);
 
     let mut lineups: Vec<IndexedLineup> = Vec::with_capacity(lineups_count);
 
@@ -1135,54 +1191,43 @@ pub(crate) fn generate_top_heavy_lineups_indexed(
         let item1_rating = current_ratings[item1];
         let pos1 = sorted_position[item1];
 
-        // The rest of the lineup, drawn from the window around item1. `chosen`
-        // marks item1 and any already-picked opponent as unavailable within
-        // this lineup (sampling item1 is with-replacement across lineups, so no
-        // global alive array — exclusion is per-lineup).
-        let mut chosen = vec![false; n];
-        chosen[pos1] = true;
+        // Gather the info-gain opponent window once around `pos1` and draw
+        // `opponents_needed` distinct items from it without replacement.
+        let window_start = pos1.saturating_sub(half_w);
+        let window_end = (pos1 + half_w + 1).min(n);
+        candidates.clear();
+        weights.clear();
+        for &(cand_item, cand_rating) in &sorted_pool[window_start..window_end] {
+            if cand_item == item1 {
+                continue;
+            }
+            candidates.push(cand_item);
+            weights.push(window_info_gain(
+                item1_rating,
+                cand_rating,
+                item1,
+                cand_item,
+                current_stds,
+                matchmaking_sharpness,
+            ));
+        }
+        debug_assert!(
+            candidates.len() >= opponents_needed,
+            "top-heavy lineup window had too few opponents"
+        );
+
         let mut lineup: IndexedLineup = Vec::with_capacity(lineup_size);
         lineup.push(item1);
         for _ in 0..opponents_needed {
-            // The fixed window normally holds every opponent the lineup needs.
-            // Widen it only when it does not — with few items, or once earlier
-            // draws have consumed the neighbourhood.
-            let mut window_radius = half_w;
-            let (mut candidates, mut weights) = (Vec::new(), Vec::new());
-            loop {
-                let window_start = pos1.saturating_sub(window_radius);
-                let window_end = (pos1 + window_radius + 1).min(n);
-                candidates.clear();
-                weights.clear();
-                for p in window_start..window_end {
-                    if !chosen[p] {
-                        candidates.push(p);
-                        weights.push(window_info_gain(
-                            item1_rating,
-                            sorted_pool[p].1,
-                            item1,
-                            sorted_pool[p].0,
-                            current_stds,
-                            matchmaking_sharpness,
-                        ));
-                    }
-                }
-                if !candidates.is_empty() || (window_start == 0 && window_end == n) {
-                    break;
-                }
-                window_radius *= 2;
-            }
-            // num_items >= lineup_size guarantees an unchosen item exists.
-            debug_assert!(!candidates.is_empty(), "top-heavy lineup window was empty");
             let total_candidate_weight: f64 = weights.iter().sum();
             let selected = if total_candidate_weight == 0.0 {
                 rng.random_range(0..candidates.len())
             } else {
                 weighted_random_select(&weights, total_candidate_weight, rng)
             };
-            let pos = candidates[selected];
-            chosen[pos] = true;
-            lineup.push(sorted_pool[pos].0);
+            let opponent = candidates.remove(selected);
+            weights.remove(selected);
+            lineup.push(opponent);
         }
         for &item in &lineup {
             local_weights.record_edges(item, opponents_needed, &mut local_edge_counts);
@@ -1932,16 +1977,42 @@ mod tests {
         assert_eq!(counts, [6, 4]);
         let expected_0 = (base[0] / (6.0f64).powf(coverage)) / max_initial;
         let expected_1 = (base[1] / (4.0f64).powf(coverage)) / max_initial;
-        assert!((tracker.weights[0] - expected_0).abs() < 1e-12);
-        assert!((tracker.weights[1] - expected_1).abs() < 1e-12);
+        assert!((tracker.weight(0) - expected_0).abs() < 1e-12);
+        assert!((tracker.weight(1) - expected_1).abs() < 1e-12);
 
         // With coverage = 0.0, normalized weights stay untouched while edge counts still advance.
         let mut noop = IntraBatchSelectionWeights::new(&initial_weights, 0.0);
-        let before_noop = noop.weights.clone();
+        let before_noop = [noop.weight(0), noop.weight(1)];
         let mut counts_noop = initial_edges;
         noop.record_edges(0, 5, &mut counts_noop);
         assert_eq!(counts_noop[0], 9);
-        assert_eq!(noop.weights, before_noop);
+        assert_eq!([noop.weight(0), noop.weight(1)], before_noop);
+    }
+
+    #[test]
+    fn test_intra_batch_selection_weights_tree_skips_zeros_and_padding() {
+        // Non-power-of-two length (5 -> 8 leaves, 3 padding slots) with zeros
+        // at the start, middle, and end, plus tiny-scale weights. The segment
+        // tree must never select a zero-weight item or padding slot, and must
+        // preserve the 1:3 ratio between the two positive items.
+        let weights = [0.0, 1e-300, 0.0, 3e-300, 0.0];
+        let tracker = IntraBatchSelectionWeights::new(&weights, 1.0);
+        let mut rng = make_rng(Some(7), crate::seed::SUBSYSTEM_PAIRING);
+
+        let mut counts = [0usize; 5];
+        for _ in 0..4000 {
+            let pick = tracker.select(&mut rng);
+            assert!(pick < weights.len(), "selected out-of-bounds padding index {pick}");
+            counts[pick] += 1;
+        }
+        assert_eq!(counts[0], 0);
+        assert_eq!(counts[2], 0);
+        assert_eq!(counts[4], 0);
+        let ratio = counts[3] as f64 / counts[1] as f64;
+        assert!(
+            (ratio - 3.0).abs() < 0.3,
+            "expected ~3:1 ratio, got {counts:?} (ratio {ratio:.2})"
+        );
     }
 
     #[test]
