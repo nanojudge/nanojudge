@@ -40,6 +40,10 @@ pub struct ParseResult {
     /// Verdict distribution `[P(Option 1 wins), P(Option 2 wins)]` — item1 is
     /// shown as Option 1. None if extraction failed.
     pub category_probs: Option<[f64; 2]>,
+    /// Total raw probability mass on the two option tokens before
+    /// normalization. Some in logprobs mode when parsing succeeds; None in
+    /// text mode or on failure.
+    pub logprob_coverage: Option<f64>,
 }
 
 /// Map an option digit to its verdict index (1 → 0, 2 → 1).
@@ -112,7 +116,10 @@ fn find_pairwise_verdicts(text: &str) -> Vec<(usize, usize)> {
 /// only the LAST match; if that final verdict token is not standalone or falls
 /// below `min_logprob_coverage`, the whole judgement fails (no falling back to
 /// an earlier match).
-fn extract_pairwise_probabilities(logprobs: &[LogprobContent], min_logprob_coverage: f64) -> Option<[f64; 2]> {
+fn extract_pairwise_probabilities(
+    logprobs: &[LogprobContent],
+    min_logprob_coverage: f64,
+) -> Option<([f64; 2], f64)> {
     if logprobs.is_empty() {
         return None;
     }
@@ -149,11 +156,11 @@ fn extract_pairwise_probabilities(logprobs: &[LogprobContent], min_logprob_cover
     }
 
     let prob_sum: f64 = choice_probs.iter().sum();
-    if prob_sum >= min_logprob_coverage && prob_sum > 0.0 {
+    if prob_sum.is_finite() && prob_sum >= min_logprob_coverage && prob_sum > 0.0 {
         for p in &mut choice_probs {
             *p /= prob_sum;
         }
-        Some(choice_probs)
+        Some((choice_probs, prob_sum))
     } else {
         None
     }
@@ -163,8 +170,15 @@ fn extract_pairwise_probabilities(logprobs: &[LogprobContent], min_logprob_cover
 ///
 /// Logprobs only — no text fallback. Returns None if logprob extraction fails.
 pub fn parse_response(logprobs: &[LogprobContent], min_logprob_coverage: f64) -> ParseResult {
-    ParseResult {
-        category_probs: extract_pairwise_probabilities(logprobs, min_logprob_coverage),
+    match extract_pairwise_probabilities(logprobs, min_logprob_coverage) {
+        Some((category_probs, logprob_coverage)) => ParseResult {
+            category_probs: Some(category_probs),
+            logprob_coverage: Some(logprob_coverage),
+        },
+        None => ParseResult {
+            category_probs: None,
+            logprob_coverage: None,
+        },
     }
 }
 
@@ -365,8 +379,18 @@ fn find_lineup_ranking_block(text: &str, lineup_size: usize) -> Option<Vec<(usiz
     None
 }
 
-/// Read a lineup response's logprobs into a [`LineupVerdict`]: the emitted
-/// ranking, plus each place's probability for its pick.
+/// Parsed lineup judgement from logprobs: the normalized verdict plus the
+/// minimum unplaced-option probability mass across the checked places
+/// (`0..lineup_size - 1`).
+#[derive(Debug, PartialEq)]
+pub struct LineupLogprobParse {
+    pub verdict: LineupVerdict,
+    pub logprob_coverage: f64,
+}
+
+/// Read a lineup response's logprobs into a [`LineupLogprobParse`]: the emitted
+/// ranking, each place's probability for its pick, and the minimum unplaced-
+/// option coverage across the checked places.
 ///
 /// Uses the exact same grammar as `parse_lineup_text`: locate the final
 /// complete `lineup_size`-line ranking block and require its options to be a
@@ -385,8 +409,8 @@ pub fn parse_lineup(
     logprobs: &[LogprobContent],
     lineup_size: usize,
     min_logprob_coverage: f64,
-) -> Option<LineupVerdict> {
-    if logprobs.is_empty() {
+) -> Option<LineupLogprobParse> {
+    if logprobs.is_empty() || lineup_size < 2 {
         return None;
     }
 
@@ -403,6 +427,7 @@ pub fn parse_lineup(
 
     let mut placed = vec![false; lineup_size];
     let mut place_probs = Vec::with_capacity(lineup_size - 1);
+    let mut min_coverage = f64::INFINITY;
 
     for (rank, &(byte_pos, letter)) in block.iter().enumerate() {
         let tok_idx = token_ends.partition_point(|&e| e <= byte_pos);
@@ -435,16 +460,20 @@ pub fn parse_lineup(
             .filter(|&i| !placed[i])
             .map(|i| raw_dist[i])
             .sum();
-        if unplaced_mass < min_logprob_coverage || unplaced_mass <= 0.0 {
+        if !unplaced_mass.is_finite() || unplaced_mass < min_logprob_coverage || unplaced_mass <= 0.0 {
             return None;
         }
+        min_coverage = min_coverage.min(unplaced_mass);
         place_probs.push(raw_dist[letter] / unplaced_mass);
         placed[letter] = true;
     }
 
-    Some(LineupVerdict {
-        ranking: block.iter().map(|&(_, letter)| letter).collect(),
-        place_probs,
+    Some(LineupLogprobParse {
+        verdict: LineupVerdict {
+            ranking: block.iter().map(|&(_, letter)| letter).collect(),
+            place_probs,
+        },
+        logprob_coverage: min_coverage,
     })
 }
 
@@ -479,6 +508,7 @@ pub fn parse_lineup_text(text: &str, lineup_size: usize) -> Option<LineupVerdict
 pub fn parse_response_text(text: &str) -> ParseResult {
     ParseResult {
         category_probs: find_pairwise_verdicts(text).last().map(|&(_, idx)| one_hot(idx)),
+        logprob_coverage: None,
     }
 }
 
@@ -514,11 +544,13 @@ mod tests {
             },
         ];
 
-        let probs = extract_pairwise_probabilities(&logprobs, DEFAULT_MIN_LOGPROB_COVERAGE)
-            .expect("distribution should be Some");
+        let (probs, coverage) =
+            extract_pairwise_probabilities(&logprobs, DEFAULT_MIN_LOGPROB_COVERAGE)
+                .expect("distribution should be Some");
         // Option 1 dominates, so P(Option 1) should carry almost all the mass.
         assert!(probs[0] > 0.9, "P(Option 1) {} should be > 0.9", probs[0]);
         assert!((probs.iter().sum::<f64>() - 1.0).abs() < 1e-9, "distribution should normalize");
+        assert!((coverage - ((-0.05_f64).exp() + (-3.5_f64).exp())).abs() < 1e-9);
     }
 
     #[test]
@@ -863,8 +895,9 @@ mod tests {
         ]
     }
 
-    /// Assert a lineup verdict's ranking and place probabilities.
-    fn assert_verdict(v: &LineupVerdict, ranking: &[usize], place_probs: &[f64]) {
+    /// Assert a lineup parse's verdict ranking and place probabilities.
+    fn assert_verdict(p: &LineupLogprobParse, ranking: &[usize], place_probs: &[f64]) {
+        let v = &p.verdict;
         assert_eq!(v.ranking, ranking, "ranking");
         assert_eq!(v.place_probs.len(), place_probs.len(), "place_probs length");
         for (got, want) in v.place_probs.iter().zip(place_probs) {
@@ -1475,5 +1508,88 @@ mod tests {
             parse_lineup_text(paren_list, 3),
             Some(LineupVerdict { ranking: vec![2, 1, 0], place_probs: vec![1.0, 1.0] })
         );
+    }
+
+    #[test]
+    fn test_parse_records_logprob_coverage_for_pairwise_and_lineup() {
+        // Pairwise: 0.60 + 0.20 = 0.80 option mass.
+        let pair_lp = vec![
+            plain("Verdict: Option "),
+            LogprobContent {
+                token: "1".to_string(),
+                top_logprobs: Some(vec![
+                    TopLogprob { token: "1".to_string(), logprob: (0.60_f64).ln() },
+                    TopLogprob { token: "2".to_string(), logprob: (0.20_f64).ln() },
+                    TopLogprob { token: "3".to_string(), logprob: (0.20_f64).ln() },
+                ]),
+            },
+        ];
+        let parsed = parse_response(&pair_lp, 0.75);
+        let probs = parsed.category_probs.expect("0.80 clears 0.75");
+        assert!((probs[0] - 0.75).abs() < 1e-9);
+        assert!((probs[1] - 0.25).abs() < 1e-9);
+        assert!((parsed.logprob_coverage.unwrap() - 0.80).abs() < 1e-9);
+
+        let rejected = parse_response(&pair_lp, 0.95);
+        assert!(rejected.category_probs.is_none());
+        assert!(rejected.logprob_coverage.is_none());
+
+        let text = parse_response_text("Verdict: Option 1");
+        assert_eq!(text.category_probs, Some(one_hot(0)));
+        assert_eq!(text.logprob_coverage, None);
+
+        // Non-finite logprob mass must be rejected, not produce NaN.
+        let non_finite_lp = vec![
+            plain("Verdict: Option "),
+            LogprobContent {
+                token: "1".to_string(),
+                top_logprobs: Some(vec![
+                    TopLogprob { token: "1".to_string(), logprob: 1000.0 },
+                    TopLogprob { token: "2".to_string(), logprob: 0.0 },
+                ]),
+            },
+        ];
+        assert!(parse_response(&non_finite_lp, 0.5).category_probs.is_none());
+
+        // Lineup: minimum unplaced-option coverage across checked places (last place exempt).
+        let make_lineup = |p1_mass: f64, p2_mass: f64| {
+            vec![
+                plain("1st: Option"),
+                LogprobContent {
+                    token: " A".to_string(),
+                    top_logprobs: Some(vec![
+                        TopLogprob { token: " A".to_string(), logprob: (p1_mass * 0.75).ln() },
+                        TopLogprob { token: " B".to_string(), logprob: (p1_mass * 0.15).ln() },
+                        TopLogprob { token: " C".to_string(), logprob: (p1_mass * 0.10).ln() },
+                    ]),
+                },
+                plain("\n2nd: Option"),
+                LogprobContent {
+                    token: " B".to_string(),
+                    top_logprobs: Some(vec![
+                        TopLogprob { token: " A".to_string(), logprob: (0.05_f64).ln() },
+                        TopLogprob { token: " B".to_string(), logprob: (p2_mass * 0.75).ln() },
+                        TopLogprob { token: " C".to_string(), logprob: (p2_mass * 0.25).ln() },
+                    ]),
+                },
+                plain("\n3rd: Option"),
+                LogprobContent {
+                    token: " C".to_string(),
+                    top_logprobs: Some(vec![
+                        TopLogprob { token: " C".to_string(), logprob: (0.10_f64).ln() },
+                    ]),
+                },
+            ]
+        };
+
+        let p_first_higher = parse_lineup(&make_lineup(0.95, 0.80), 3, 0.75).expect("0.80 clears 0.75");
+        assert_verdict(&p_first_higher, &[0, 1, 2], &[0.75, 0.75]);
+        assert!((p_first_higher.logprob_coverage - 0.80).abs() < 1e-9);
+
+        let p_second_higher = parse_lineup(&make_lineup(0.80, 0.95), 3, 0.75).expect("0.80 clears 0.75");
+        assert_verdict(&p_second_higher, &[0, 1, 2], &[0.75, 0.75]);
+        assert!((p_second_higher.logprob_coverage - 0.80).abs() < 1e-9);
+
+        assert!(parse_lineup(&make_lineup(0.95, 0.80), 3, 0.85).is_none());
     }
 }

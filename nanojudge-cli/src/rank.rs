@@ -158,6 +158,7 @@ struct LoadedReuse {
     record: serde_json::Value,
     temperature: f64,
     hit_max_tokens: bool,
+    logprob_coverage: Option<f64>,
     response_text: Option<String>,
     reasoning_text: Option<String>,
 }
@@ -165,8 +166,10 @@ struct LoadedReuse {
 /// Pick the loaded judgements this run can reuse. A loaded judgement qualifies
 /// when its judge reuses results in this run and it was made with the same
 /// deliberation, `reasoning_effort`, `provider` and `chat_template_kwargs`,
-/// and, in text mode or lineup mode (size >= 3), at temperature 0. Every judge
-/// in `records` must be in `judges`.
+/// at temperature 0 in text mode or lineup mode (size >= 3), and — in logprobs
+/// mode — with a `logprob_coverage` that clears the judge's
+/// `min_logprob_coverage` for this run. Every judge in `records` must be in
+/// `judges`.
 fn loaded_reuse_entries(
     records: Vec<serde_json::Value>,
     judges: &[ResolvedJudge],
@@ -215,6 +218,20 @@ fn loaded_reuse_entries(
             continue;
         }
         let hit_max_tokens = field(&record, "hit_max_tokens")?.as_bool().ok_or_else(|| malformed("hit_max_tokens"))?;
+        let logprob_coverage = if judge.logprobs {
+            let cov = field(&record, "logprob_coverage")?
+                .as_f64()
+                .ok_or_else(|| malformed("logprob_coverage"))?;
+            if !cov.is_finite() || cov <= 0.0 {
+                return Err(malformed("logprob_coverage"));
+            }
+            if cov < judge.min_logprob_coverage {
+                continue;
+            }
+            Some(cov)
+        } else {
+            None
+        };
         // A text field is absent when its run didn't save it, and null when the
         // endpoint returned none; either way there is no text to carry over.
         let text = |name: &str| record.get(name).and_then(|v| v.as_str()).map(str::to_owned);
@@ -225,6 +242,7 @@ fn loaded_reuse_entries(
             record,
             temperature,
             hit_max_tokens,
+            logprob_coverage,
             response_text,
             reasoning_text,
         });
@@ -235,14 +253,16 @@ fn loaded_reuse_entries(
 /// Fill a reuse cache from loaded judgements, keeping the first of any repeats.
 fn seed_reuse_cache<R>(
     loaded: Vec<LoadedReuse>,
-    result: fn(&serde_json::Value, Option<String>, Option<String>, bool) -> R,
+    build: fn(LoadedReuse) -> R,
 ) -> ReuseCache<R> {
     let mut cache: ReuseCache<R> = HashMap::new();
     for l in loaded {
-        cache.entry(l.key).or_insert_with(|| {
+        let key = l.key;
+        let temperature = l.temperature;
+        cache.entry(key).or_insert_with(|| {
             let judged = Judged {
-                result: result(&l.record, l.response_text, l.reasoning_text, l.hit_max_tokens),
-                temperature: l.temperature,
+                result: build(l),
+                temperature,
             };
             Arc::new(OnceCell::from(Arc::new(judged)))
         });
@@ -252,43 +272,37 @@ fn seed_reuse_cache<R>(
 
 /// A loaded pair record as a reusable result. It sent no request, so it
 /// carries no retries or usage.
-fn loaded_pair_result(
-    record: &serde_json::Value,
-    response_text: Option<String>,
-    reasoning_text: Option<String>,
-    hit_max_tokens: bool,
-) -> PairJudgementResult {
-    let probs = &record["category_probs"];
+fn loaded_pair_result(loaded: LoadedReuse) -> PairJudgementResult {
+    let probs = &loaded.record["category_probs"];
     let prob = |i: usize| probs[i].as_f64().expect("load_edges validates category_probs");
     PairJudgementResult {
-        parse_result: ParseResult { category_probs: Some([prob(0), prob(1)]) },
-        response_text,
-        reasoning_text,
+        parse_result: ParseResult {
+            category_probs: Some([prob(0), prob(1)]),
+            logprob_coverage: loaded.logprob_coverage,
+        },
+        response_text: loaded.response_text,
+        reasoning_text: loaded.reasoning_text,
         retries_used: 0,
         usage: None,
-        hit_max_tokens,
+        hit_max_tokens: loaded.hit_max_tokens,
     }
 }
 
 /// A loaded lineup record as a reusable result, like `loaded_pair_result`.
-fn loaded_lineup_result(
-    record: &serde_json::Value,
-    response_text: Option<String>,
-    reasoning_text: Option<String>,
-    hit_max_tokens: bool,
-) -> LineupJudgementResult {
-    let numbers = |name: &str| record[name].as_array().expect("load_edges validates lineup verdicts");
+fn loaded_lineup_result(loaded: LoadedReuse) -> LineupJudgementResult {
+    let numbers = |name: &str| loaded.record[name].as_array().expect("load_edges validates lineup verdicts");
     let verdict = LineupVerdict {
         ranking: numbers("ranking").iter().map(|v| v.as_u64().expect("load_edges validates ranking") as usize).collect(),
         place_probs: numbers("place_probs").iter().map(|v| v.as_f64().expect("load_edges validates place_probs")).collect(),
     };
     LineupJudgementResult {
         verdict: Some(verdict),
-        response_text,
-        reasoning_text,
+        logprob_coverage: loaded.logprob_coverage,
+        response_text: loaded.response_text,
+        reasoning_text: loaded.reasoning_text,
         retries_used: 0,
         usage: None,
-        hit_max_tokens,
+        hit_max_tokens: loaded.hit_max_tokens,
     }
 }
 
@@ -1736,6 +1750,9 @@ async fn run_pairwise_judgements(
                                 "hit_max_tokens": result.hit_max_tokens,
                                 "reused": reused,
                             });
+                            if let Some(logprob_coverage) = result.parse_result.logprob_coverage {
+                                line["logprob_coverage"] = serde_json::json!(logprob_coverage);
+                            }
                             if let (false, Some(usage)) = (reused, &result.usage) {
                                 line["usage"] = usage.to_json();
                             }
@@ -2255,6 +2272,9 @@ async fn run_lineup_judgements(
                                 "hit_max_tokens": tw.hit_max_tokens,
                                 "reused": reused,
                             });
+                            if let Some(logprob_coverage) = tw.logprob_coverage {
+                                line["logprob_coverage"] = serde_json::json!(logprob_coverage);
+                            }
                             if let (false, Some(usage)) = (reused, &tw.usage) {
                                 line["usage"] = usage.to_json();
                             }
@@ -2834,7 +2854,7 @@ mod tests {
 
     /// A saved pair record from `reuse_judge`'s judge with matching settings.
     fn reuse_record(temperature: f64, logprobs: bool) -> serde_json::Value {
-        serde_json::json!({
+        let mut record = serde_json::json!({
             "judge_model": "m", "judge_endpoint": "http://e",
             "logprobs": logprobs,
             "deliberation": false, "reasoning_effort": "none",
@@ -2842,7 +2862,11 @@ mod tests {
             "prompt_hash": "00000000000000ff", "temperature": temperature,
             "hit_max_tokens": false, "category_probs": [1.0, 0.0],
             "response": "Verdict: Option 1",
-        })
+        });
+        if logprobs {
+            record["logprob_coverage"] = serde_json::json!(1.0);
+        }
+        record
     }
 
     fn reused_keys(records: Vec<serde_json::Value>, judge: ResolvedJudge, lineup_size: usize) -> Vec<(usize, u64)> {
@@ -2901,6 +2925,107 @@ mod tests {
         // Lineups (size >= 3) also require temperature 0 even with logprobs.
         assert!(reused_keys(vec![reuse_record(0.7, true)], reuse_judge(0.0, true), 3).is_empty());
         assert_eq!(reused_keys(vec![reuse_record(0.0, true)], reuse_judge(0.0, true), 3), vec![(0, 0xff)]);
+    }
+
+    #[test]
+    fn test_loaded_reuse_checks_logprob_coverage() {
+        let make_judge = || {
+            let mut judge = reuse_judge(0.0, true);
+            judge.min_logprob_coverage = 0.95;
+            judge
+        };
+
+        // Above or equal to threshold: eligible, preserving measured coverage.
+        let mut exact = reuse_record(0.0, true);
+        exact["logprob_coverage"] = serde_json::json!(0.95);
+        let entries = loaded_reuse_entries(vec![exact], &[make_judge()], false, 2, Path::new("f.jsonl")).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].logprob_coverage, Some(0.95));
+
+        // JSON save/load must round-trip coverage bit-identically (serde_json float_roundtrip)
+        // so a value on or just above a threshold never drifts below it on reload.
+        for ulp in 0..64u64 {
+            let cov = f64::from_bits(0.95_f64.to_bits() + ulp);
+            let mut rec = reuse_record(0.0, true);
+            rec["logprob_coverage"] = serde_json::json!(cov);
+            let reloaded: serde_json::Value =
+                serde_json::from_str(&serde_json::to_string(&rec).unwrap()).unwrap();
+            let mut tight_judge = make_judge();
+            tight_judge.min_logprob_coverage = cov;
+            let entries = loaded_reuse_entries(
+                vec![reloaded],
+                &[tight_judge],
+                false,
+                2,
+                Path::new("f.jsonl"),
+            )
+            .unwrap();
+            assert_eq!(entries.len(), 1, "ulp +{ulp}: {cov:?} drifted on JSON round-trip");
+            assert_eq!(entries[0].logprob_coverage.unwrap().to_bits(), cov.to_bits());
+        }
+
+        let mut above = reuse_record(0.0, true);
+        above["logprob_coverage"] = serde_json::json!(0.99);
+        assert_eq!(reused_keys(vec![above.clone()], make_judge(), 2), vec![(0, 0xff)]);
+        assert_eq!(reused_keys(vec![above], make_judge(), 3), vec![(0, 0xff)]);
+
+        // Below threshold (stricter run): skipped without failing the load.
+        let mut loose = reuse_record(0.0, true);
+        loose["logprob_coverage"] = serde_json::json!(0.80);
+        assert!(reused_keys(vec![loose.clone()], make_judge(), 2).is_empty());
+        assert!(reused_keys(vec![loose.clone()], make_judge(), 3).is_empty());
+
+        // Missing logprob_coverage fails the load loudly, like other reuse fields.
+        let mut missing = reuse_record(0.0, true);
+        missing.as_object_mut().unwrap().remove("logprob_coverage");
+        let err = loaded_reuse_entries(vec![missing], &[make_judge()], false, 2, Path::new("f.jsonl"))
+            .err()
+            .expect("missing logprob_coverage must fail");
+        assert!(err.to_string().contains("has no logprob_coverage field"), "{err}");
+
+        // If an earlier record for the same prompt falls below the threshold and
+        // a later one clears it, the eligible record still seeds the cache.
+        let mut good = reuse_record(0.0, true);
+        good["logprob_coverage"] = serde_json::json!(0.97);
+        let entries = loaded_reuse_entries(
+            vec![loose, good],
+            &[make_judge()],
+            false,
+            2,
+            Path::new("f.jsonl"),
+        )
+        .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].logprob_coverage, Some(0.97));
+
+        // Malformed null, non-numeric, or non-positive logprob_coverage fails loudly.
+        for bad in [
+            serde_json::Value::Null,
+            serde_json::json!("0.95"),
+            serde_json::json!(0.0),
+            serde_json::json!(-0.1),
+        ] {
+            let mut rec = reuse_record(0.0, true);
+            rec["logprob_coverage"] = bad;
+            let err = loaded_reuse_entries(vec![rec], &[make_judge()], false, 2, Path::new("f.jsonl"))
+                .err()
+                .expect("malformed logprob_coverage must fail");
+            assert!(err.to_string().contains("malformed logprob_coverage"), "{err}");
+        }
+
+        // Text mode ignores logprob_coverage and still reuses normally.
+        let mut text_judge = reuse_judge(0.0, false);
+        text_judge.min_logprob_coverage = 0.95;
+        let entries = loaded_reuse_entries(
+            vec![reuse_record(0.0, false)],
+            &[text_judge],
+            false,
+            2,
+            Path::new("f.jsonl"),
+        )
+        .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].logprob_coverage, None);
     }
 
     #[test]
@@ -3612,5 +3737,343 @@ mod tests {
 
             server.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn test_loaded_reuse_respects_stricter_logprob_coverage_end_to_end() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn spawn_mock(body: String) -> (u16, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+            let requests = Arc::new(AtomicUsize::new(0));
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let req_srv = requests.clone();
+            let handle = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let (req_c, resp) = (req_srv.clone(), resp.clone());
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 8192];
+                        let _ = stream.read(&mut buf).await;
+                        req_c.fetch_add(1, Ordering::SeqCst);
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            (port, requests, handle)
+        }
+
+        // --- Pairwise (0.80 coverage: 0.60 on Option 1, 0.20 on Option 2) ---
+        let pair_body = serde_json::json!({
+            "choices": [{
+                "message": {"content": "Verdict: Option 1"},
+                "finish_reason": "stop",
+                "logprobs": {
+                    "content": [
+                        {"token": "Verdict: Option "},
+                        {
+                            "token": "1",
+                            "top_logprobs": [
+                                {"token": "1", "logprob": (0.60_f64).ln()},
+                                {"token": "2", "logprob": (0.20_f64).ln()}
+                            ]
+                        }
+                    ]
+                }
+            }]
+        })
+        .to_string();
+        let (port, requests, server) = spawn_mock(pair_body).await;
+        let dir = tempfile::tempdir().unwrap();
+        let loose_path = dir.path().join("loose.jsonl");
+        let same_path = dir.path().join("same.jsonl");
+        let strict_path = dir.path().join("strict.jsonl");
+        let missing_cov_path = dir.path().join("missing_cov.jsonl");
+
+        let make_pair_req = |min_cov: f64,
+                             jpi: usize,
+                             load: Option<PathBuf>,
+                             save: Option<PathBuf>| RankRequest {
+            items: vec![Item::from("A"), Item::from("B")],
+            criteria: vec!["Best".into()],
+            config: config::NanojudgeConfig {
+                logprobs: Some(true),
+                deliberation_enabled: Some(false),
+                judgements_per_item: Some(jpi),
+                min_logprob_coverage: Some(min_cov),
+                seed: Some(4),
+                retries: Some(0),
+                save_successful_judgements: save,
+                judge: Some(vec![config::JudgeConfig {
+                    endpoint: format!("http://127.0.0.1:{port}"),
+                    model: "local".into(),
+                    temperature: Some(0.0),
+                    reasoning_effort: Some("none".into()),
+                    concurrency: Some(1),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+            load_judgements: load,
+            skip_probe: true,
+            ..Default::default()
+        };
+
+        // 1. Loose run (0.75): populates both ordered prompts and saves logprob_coverage ≈ 0.80.
+        let out1 = run_request(
+            make_pair_req(0.75, 12, None, Some(loose_path.clone())),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(SilentReporter),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out1.total_judgements, 12);
+        let loose_lines: Vec<serde_json::Value> = std::fs::read_to_string(&loose_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(loose_lines.len(), 12);
+        for rec in &loose_lines {
+            let cov = rec["logprob_coverage"].as_f64().expect("saved record must carry logprob_coverage");
+            assert!((cov - 0.80).abs() < 1e-9, "coverage={cov}");
+        }
+
+        // 2. Unchanged threshold (0.75): reuses with 0 HTTP requests and preserves coverage.
+        requests.store(0, Ordering::SeqCst);
+        let out2 = run_request(
+            make_pair_req(0.75, 2, Some(loose_path.clone()), Some(same_path.clone())),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(SilentReporter),
+        )
+        .await
+        .unwrap();
+        assert_eq!(requests.load(Ordering::SeqCst), 0, "unchanged threshold should reuse");
+        assert_eq!(out2.total_judgements, 14);
+        assert_eq!(out2.loaded_judgements, Some(12));
+        let same_lines: Vec<serde_json::Value> = std::fs::read_to_string(&same_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(same_lines.len(), 2);
+        for rec in &same_lines {
+            assert_eq!(rec["reused"], true);
+            let cov = rec["logprob_coverage"].as_f64().expect("reused record must preserve logprob_coverage");
+            assert!((cov - 0.80).abs() < 1e-9, "coverage={cov}");
+        }
+
+        // 3. Stricter threshold (0.95) against the same 0.80 mock: does NOT reuse,
+        //    sends fresh requests which fail the 0.95 parser check (0 new successes).
+        requests.store(0, Ordering::SeqCst);
+        let err3 = run_request(
+            make_pair_req(0.95, 2, Some(loose_path.clone()), Some(strict_path.clone())),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(SilentReporter),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err3, Error::NoResults(_)), "{err3:?}");
+        assert_eq!(requests.load(Ordering::SeqCst), 2, "stricter threshold must request fresh judgements");
+        assert!(std::fs::read_to_string(&strict_path).unwrap().is_empty());
+
+        // 4. Chained reuse from same.jsonl under stricter threshold (0.95) is also blocked.
+        requests.store(0, Ordering::SeqCst);
+        let err4 = run_request(
+            make_pair_req(0.95, 2, Some(same_path.clone()), None),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(SilentReporter),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err4, Error::NoResults(_)), "{err4:?}");
+        assert_eq!(requests.load(Ordering::SeqCst), 2, "chained stricter run must not reuse");
+
+        // 5. Stricter threshold (0.95) when the endpoint now clears 0.95 (0.98 coverage):
+        //    keeps all 12 historical edges AND requests fresh judgements instead of reusing.
+        let strict_body = serde_json::json!({
+            "choices": [{
+                "message": {"content": "Verdict: Option 1"},
+                "finish_reason": "stop",
+                "logprobs": {
+                    "content": [
+                        {"token": "Verdict: Option "},
+                        {
+                            "token": "1",
+                            "top_logprobs": [
+                                {"token": "1", "logprob": (0.88_f64).ln()},
+                                {"token": "2", "logprob": (0.10_f64).ln()}
+                            ]
+                        }
+                    ]
+                }
+            }]
+        })
+        .to_string();
+        let (sport, srequests, sserver) = spawn_mock(strict_body).await;
+        // Rewrite endpoint in loose.jsonl to match the new mock port so judge_id matches.
+        let strict_seed_path = dir.path().join("loose_for_strict.jsonl");
+        let strict_seed_contents = std::fs::read_to_string(&loose_path)
+            .unwrap()
+            .replace(&format!("http://127.0.0.1:{port}"), &format!("http://127.0.0.1:{sport}"));
+        std::fs::write(&strict_seed_path, strict_seed_contents).unwrap();
+        let mut strict_ok_req = make_pair_req(0.95, 2, Some(strict_seed_path), None);
+        strict_ok_req.config.judge.as_mut().unwrap()[0].endpoint = format!("http://127.0.0.1:{sport}");
+        let out_strict_ok = run_request(
+            strict_ok_req,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(SilentReporter),
+        )
+        .await
+        .unwrap();
+        assert!(srequests.load(Ordering::SeqCst) > 0, "must request fresh judgements when loaded coverage < 0.95");
+        assert_eq!(out_strict_ok.total_judgements, 14, "historical edges kept + 2 fresh judgements");
+        assert_eq!(out_strict_ok.loaded_judgements, Some(12));
+        sserver.abort();
+
+        // 6. Missing logprob_coverage in logprobs mode fails the load loudly.
+        let missing_cov_contents: String = loose_lines
+            .iter()
+            .map(|rec| {
+                let mut obj = rec.clone();
+                obj.as_object_mut().unwrap().remove("logprob_coverage");
+                serde_json::to_string(&obj).unwrap()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(&missing_cov_path, missing_cov_contents).unwrap();
+        requests.store(0, Ordering::SeqCst);
+        let err6 = run_request(
+            make_pair_req(0.75, 2, Some(missing_cov_path), None),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(SilentReporter),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err6, Error::Input(_)) && err6.to_string().contains("logprob_coverage"), "{err6:?}");
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+
+        server.abort();
+
+        // --- Lineup (size 3, place 1 coverage 0.96, place 2 coverage 0.80 -> min 0.80) ---
+        let lineup_body = serde_json::json!({
+            "choices": [{
+                "message": {"content": "First place is Option A\nSecond place is Option B\nThird place is Option C"},
+                "finish_reason": "stop",
+                "logprobs": {
+                    "content": [
+                        {"token": "First place is Option "},
+                        {
+                            "token": "A",
+                            "top_logprobs": [
+                                {"token": "A", "logprob": (0.72_f64).ln()},
+                                {"token": "B", "logprob": (0.16_f64).ln()},
+                                {"token": "C", "logprob": (0.08_f64).ln()}
+                            ]
+                        },
+                        {"token": "\nSecond place is Option "},
+                        {
+                            "token": "B",
+                            "top_logprobs": [
+                                {"token": "B", "logprob": (0.60_f64).ln()},
+                                {"token": "C", "logprob": (0.20_f64).ln()}
+                            ]
+                        },
+                        {"token": "\nThird place is Option "},
+                        {
+                            "token": "C",
+                            "top_logprobs": [
+                                {"token": "C", "logprob": (1.0_f64).ln()}
+                            ]
+                        }
+                    ]
+                }
+            }]
+        })
+        .to_string();
+        let (lport, lrequests, lserver) = spawn_mock(lineup_body).await;
+        let lineup_loose = dir.path().join("lineup_loose.jsonl");
+
+        let make_lineup_req = |min_cov: f64,
+                               jpi: usize,
+                               load: Option<PathBuf>,
+                               save: Option<PathBuf>| RankRequest {
+            items: vec![Item::from("A"), Item::from("B"), Item::from("C")],
+            criteria: vec!["Best".into()],
+            config: config::NanojudgeConfig {
+                logprobs: Some(true),
+                deliberation_enabled: Some(false),
+                lineup_size: Some(3),
+                judgements_per_item: Some(jpi),
+                min_logprob_coverage: Some(min_cov),
+                seed: Some(4),
+                retries: Some(0),
+                save_successful_judgements: save,
+                judge: Some(vec![config::JudgeConfig {
+                    endpoint: format!("http://127.0.0.1:{lport}"),
+                    model: "local".into(),
+                    temperature: Some(0.0),
+                    reasoning_effort: Some("none".into()),
+                    concurrency: Some(1),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+            load_judgements: load,
+            skip_probe: true,
+            ..Default::default()
+        };
+
+        // Run with enough calls to cover all 6 permutations of (A, B, C).
+        let lout1 = run_request(
+            make_lineup_req(0.75, 40, None, Some(lineup_loose.clone())),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(SilentReporter),
+        )
+        .await
+        .unwrap();
+        let lineup_saved: Vec<serde_json::Value> = std::fs::read_to_string(&lineup_loose)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lineup_saved.len(), lout1.total_judgements);
+        for rec in &lineup_saved {
+            let cov = rec["logprob_coverage"].as_f64().expect("lineup record must carry logprob_coverage");
+            assert!((cov - 0.80).abs() < 1e-9, "lineup coverage={cov}");
+        }
+
+        // Same seed + unchanged threshold (0.75): 0 new requests (all reused).
+        lrequests.store(0, Ordering::SeqCst);
+        let lout2 = run_request(
+            make_lineup_req(0.75, 3, Some(lineup_loose.clone()), None),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(SilentReporter),
+        )
+        .await
+        .unwrap();
+        assert_eq!(lrequests.load(Ordering::SeqCst), 0, "unchanged lineup threshold should reuse");
+        assert!(lout2.total_judgements > lout1.total_judgements);
+
+        // Tighter threshold (0.90): does not reuse, sends fresh requests which fail 0.90.
+        lrequests.store(0, Ordering::SeqCst);
+        let lerr3 = run_request(
+            make_lineup_req(0.90, 3, Some(lineup_loose), None),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(SilentReporter),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(lerr3, Error::NoResults(_)), "{lerr3:?}");
+        assert!(lrequests.load(Ordering::SeqCst) > 0, "tighter lineup threshold must request fresh judgements");
+
+        lserver.abort();
     }
 }

@@ -418,7 +418,7 @@ pub async fn send_pair_judgement_request(
     } else {
         match &reply.content {
             Some(content) => parse_response_text(content),
-            None => ParseResult { category_probs: None },
+            None => ParseResult { category_probs: None, logprob_coverage: None },
         }
     };
 
@@ -501,6 +501,10 @@ pub struct LineupJudgementResult {
     /// presentation order (slot A first). None if the response was unparseable
     /// or truncated (`hit_max_tokens`).
     pub verdict: Option<LineupVerdict>,
+    /// Minimum unplaced-option probability mass across the checked places
+    /// (`0..lineup_size - 1`). Some in logprobs mode when parsing succeeds;
+    /// None in text mode or on failure.
+    pub logprob_coverage: Option<f64>,
     /// The visible answer. None if the endpoint returned no content.
     pub response_text: Option<String>,
     /// The model's reasoning text. None if the endpoint returned none.
@@ -520,21 +524,28 @@ async fn send_lineup_judgement_request(
     prompt: &str,
     lineup_size: usize,
     min_logprob_coverage: f64,
-) -> Result<(Option<LineupVerdict>, LlmReply), LlmError> {
+) -> Result<(Option<LineupVerdict>, Option<f64>, LlmReply), LlmError> {
     let (reply, logprobs) = send_chat_raw(client, config, prompt).await?;
 
     // A truncated response (`finish_reason == "length"`) cannot be trusted to
     // hold a finished final ranking (e.g. an ordinal walkthrough cut off before
     // the ranking block), so treat it as a parse failure.
-    let verdict = if reply.hit_max_tokens {
-        None
+    let (verdict, logprob_coverage) = if reply.hit_max_tokens {
+        (None, None)
     } else if config.logprobs {
-        parse_lineup(&logprobs, lineup_size, min_logprob_coverage)
+        match parse_lineup(&logprobs, lineup_size, min_logprob_coverage) {
+            Some(parsed) => (Some(parsed.verdict), Some(parsed.logprob_coverage)),
+            None => (None, None),
+        }
     } else {
-        reply.content.as_deref().and_then(|content| parse_lineup_text(content, lineup_size))
+        let verdict = reply
+            .content
+            .as_deref()
+            .and_then(|content| parse_lineup_text(content, lineup_size));
+        (verdict, None)
     };
 
-    Ok((verdict, reply))
+    Ok((verdict, logprob_coverage, reply))
 }
 
 /// Send a built lineup prompt of `lineup_size` options to the LLM, with
@@ -555,9 +566,10 @@ pub async fn judge_lineup(
     let mut last_err = String::new();
     for attempt in 0..=max_retries {
         match send_lineup_judgement_request(client, config, prompt, lineup_size, min_logprob_coverage).await {
-            Ok((verdict, reply)) => {
+            Ok((verdict, logprob_coverage, reply)) => {
                 return Ok(LineupJudgementResult {
                     verdict,
+                    logprob_coverage,
                     response_text: reply.content,
                     reasoning_text: reply.reasoning,
                     retries_used: attempt,
@@ -795,7 +807,7 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
-        async fn run_one(content: &str, finish_reason: &str) -> (Option<LineupVerdict>, LlmReply) {
+        async fn run_one(content: &str, finish_reason: &str) -> (Option<LineupVerdict>, Option<f64>, LlmReply) {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
             let body = serde_json::json!({
@@ -842,17 +854,19 @@ mod tests {
                            Second: Option B: sponge cake\n\
                            Third: Option C: ice cream\n\n\
                            The apple pie is";
-        let (verdict, reply) = run_one(walkthrough, "length").await;
+        let (verdict, coverage, reply) = run_one(walkthrough, "length").await;
         assert!(verdict.is_none());
+        assert!(coverage.is_none());
         assert!(reply.hit_max_tokens);
 
         // Complete ranking with finish_reason "stop" still parses.
         let complete = "First place is Option C\nSecond place is Option B\nThird place is Option A";
-        let (verdict, reply) = run_one(complete, "stop").await;
+        let (verdict, coverage, reply) = run_one(complete, "stop").await;
         assert_eq!(
             verdict,
             Some(LineupVerdict { ranking: vec![2, 1, 0], place_probs: vec![1.0, 1.0] })
         );
+        assert!(coverage.is_none());
         assert!(!reply.hit_max_tokens);
     }
 }
