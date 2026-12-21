@@ -1,7 +1,7 @@
 //! Append-only JSONL file writer with partial-line rollback on write failure.
 
 use crate::Error;
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 pub(crate) struct JsonlWriter {
@@ -12,6 +12,7 @@ pub(crate) struct JsonlWriter {
 impl JsonlWriter {
     pub(crate) fn open(path: PathBuf) -> crate::Result<Self> {
         let file = std::fs::OpenOptions::new()
+            .read(true)
             .create(true)
             .append(true)
             .open(&path)
@@ -28,10 +29,12 @@ impl JsonlWriter {
     }
 }
 
-/// A file that can be cut back to an earlier length, so a failed append can
-/// remove the partial line it left behind.
+/// A file that can inspect its end and be cut back to an earlier length, so a
+/// missing trailing newline is repaired before appending and a failed append
+/// removes the separator and partial line it left behind.
 trait TruncatableWrite: Write {
     fn current_len(&self) -> std::io::Result<u64>;
+    fn byte_at(&mut self, offset: u64) -> std::io::Result<u8>;
     fn truncate_to(&mut self, len: u64) -> std::io::Result<()>;
 }
 
@@ -40,24 +43,43 @@ impl TruncatableWrite for std::fs::File {
         Ok(self.metadata()?.len())
     }
 
+    fn byte_at(&mut self, offset: u64) -> std::io::Result<u8> {
+        self.seek(SeekFrom::Start(offset))?;
+        let mut byte = [0u8; 1];
+        self.read_exact(&mut byte)?;
+        Ok(byte[0])
+    }
+
     fn truncate_to(&mut self, len: u64) -> std::io::Result<()> {
         self.set_len(len)
     }
 }
 
-/// Append one record as a single line. If the write fails, the file is cut
-/// back to its length before the write so it never ends in a partial line.
+/// Append one record as a single line. If a non-empty file does not end with
+/// `\n`, a separating `\n` is prepended in the same write. If the write fails,
+/// the file is cut back to its length before the write so neither the separator
+/// nor a partial line is left behind.
 fn append_jsonl_line(
     file: &mut impl TruncatableWrite,
     path: &Path,
     value: &serde_json::Value,
 ) -> Result<(), String> {
-    let mut line = serde_json::to_string(value)
+    let json = serde_json::to_string(value)
         .map_err(|e| format!("Failed to serialize JSON record for {}: {e}", path.display()))?;
-    line.push('\n');
     let len_before = file
         .current_len()
         .map_err(|e| format!("Failed to read the length of {}: {e}", path.display()))?;
+    let needs_leading_newline = len_before > 0
+        && file
+            .byte_at(len_before - 1)
+            .map_err(|e| format!("Failed to inspect the end of {}: {e}", path.display()))?
+            != b'\n';
+    let mut line = String::with_capacity(json.len() + 1 + usize::from(needs_leading_newline));
+    if needs_leading_newline {
+        line.push('\n');
+    }
+    line.push_str(&json);
+    line.push('\n');
     let Err(write_err) = file.write_all(line.as_bytes()).and_then(|()| file.flush()) else {
         return Ok(());
     };
@@ -86,13 +108,16 @@ mod tests {
             fail_truncate: bool,
         }
         impl FakeFile {
-            fn new(write_budget: usize) -> Self {
+            fn with_data(data: &[u8], write_budget: usize) -> Self {
                 Self {
-                    data: b"{\"old\":1}\n".to_vec(),
+                    data: data.to_vec(),
                     write_budget,
                     fail_flush: false,
                     fail_truncate: false,
                 }
+            }
+            fn new(write_budget: usize) -> Self {
+                Self::with_data(b"{\"old\":1}\n", write_budget)
             }
         }
         impl Write for FakeFile {
@@ -115,6 +140,12 @@ mod tests {
         impl TruncatableWrite for FakeFile {
             fn current_len(&self) -> std::io::Result<u64> {
                 Ok(self.data.len() as u64)
+            }
+            fn byte_at(&mut self, offset: u64) -> std::io::Result<u8> {
+                self.data
+                    .get(offset as usize)
+                    .copied()
+                    .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "eof"))
             }
             fn truncate_to(&mut self, len: u64) -> std::io::Result<()> {
                 if self.fail_truncate {
@@ -155,6 +186,63 @@ mod tests {
         assert!(err.contains("disk full") && err.contains("truncate failed"), "{err}");
         assert!(err.contains("may be incomplete"), "{err}");
         assert_eq!(String::from_utf8(file.data).unwrap(), format!("{old}{{\"ok"));
+
+        // Unterminated input: a write that fails after the separator rolls back
+        // the separator too, and a subsequent retry still prepends it cleanly.
+        let unterminated = "{\"old\":1}";
+        let mut file = FakeFile::with_data(unterminated.as_bytes(), 1);
+        let err = append_jsonl_line(&mut file, path, &val).unwrap_err();
+        assert!(err.contains("disk full"), "{err}");
+        assert_eq!(String::from_utf8(file.data.clone()).unwrap(), unterminated);
+
+        file.write_budget = usize::MAX;
+        append_jsonl_line(&mut file, path, &val).unwrap();
+        assert_eq!(String::from_utf8(file.data).unwrap(), format!("{unterminated}\n{{\"ok\":true}}\n"));
+    }
+
+    #[test]
+    fn test_jsonl_writer_handles_empty_terminated_and_unterminated_files() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Empty file: no leading blank line.
+        let empty_path = dir.path().join("empty.jsonl");
+        let mut w = JsonlWriter::open(empty_path.clone()).unwrap();
+        w.append(&serde_json::json!({"a": 1})).unwrap();
+        assert_eq!(std::fs::read_to_string(&empty_path).unwrap(), "{\"a\":1}\n");
+
+        // Newline-terminated file (LF and CRLF): no extra blank line.
+        let lf_path = dir.path().join("lf.jsonl");
+        std::fs::write(&lf_path, "{\"a\":1}\n").unwrap();
+        let mut w = JsonlWriter::open(lf_path.clone()).unwrap();
+        w.append(&serde_json::json!({"b": 2})).unwrap();
+        assert_eq!(std::fs::read_to_string(&lf_path).unwrap(), "{\"a\":1}\n{\"b\":2}\n");
+
+        let crlf_path = dir.path().join("crlf.jsonl");
+        std::fs::write(&crlf_path, "{\"a\":1}\r\n").unwrap();
+        let mut w = JsonlWriter::open(crlf_path.clone()).unwrap();
+        w.append(&serde_json::json!({"b": 2})).unwrap();
+        assert_eq!(std::fs::read_to_string(&crlf_path).unwrap(), "{\"a\":1}\r\n{\"b\":2}\n");
+
+        // Unterminated file (and lone CR): separator inserted before first append,
+        // none before the second, and every resulting line parses as valid JSON.
+        let unterminated_path = dir.path().join("unterminated.jsonl");
+        std::fs::write(&unterminated_path, "{\"a\":1}\n{\"b\":2}").unwrap();
+        let mut w = JsonlWriter::open(unterminated_path.clone()).unwrap();
+        w.append(&serde_json::json!({"c": 3})).unwrap();
+        w.append(&serde_json::json!({"d": 4})).unwrap();
+        let contents = std::fs::read_to_string(&unterminated_path).unwrap();
+        assert_eq!(contents, "{\"a\":1}\n{\"b\":2}\n{\"c\":3}\n{\"d\":4}\n");
+        let parsed: Vec<serde_json::Value> = contents
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(parsed.len(), 4);
+
+        let cr_path = dir.path().join("cr.jsonl");
+        std::fs::write(&cr_path, "{\"a\":1}\r").unwrap();
+        let mut w = JsonlWriter::open(cr_path.clone()).unwrap();
+        w.append(&serde_json::json!({"b": 2})).unwrap();
+        assert_eq!(std::fs::read_to_string(&cr_path).unwrap(), "{\"a\":1}\r\n{\"b\":2}\n");
     }
 
     #[test]
