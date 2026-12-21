@@ -112,7 +112,7 @@ while done < budget {
 ## The math
 
 1. **Bradley-Terry MLE** — fast iterative algorithm for point-estimate scores used by lightweight rating updates
-2. **Laplace Bradley-Terry inference** — deterministic MAP fitting via Newton-CG, with correlation-aware inverse-Hessian probes producing approximate credible intervals and per-item selection weights in linear work for fixed solver limits
+2. **Laplace Bradley-Terry inference** — deterministic MAP fitting via Newton-CG, with correlation-aware inverse-Hessian probes (plus bounded targeted CG solves for severe undershoots) producing approximate credible intervals and per-item selection weights in linear work for fixed solver limits
 3. **Positional bias estimation** — jointly estimated in the Laplace fit. LLMs tend to favor whichever option is shown first; the model detects and corrects for this automatically
 4. **Smart pairing** — selects the next two-item lineups to maximize information gain per judgement
 

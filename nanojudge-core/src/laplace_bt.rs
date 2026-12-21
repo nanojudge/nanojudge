@@ -62,15 +62,25 @@ fn log_sigmoid(x: f64) -> f64 {
     }
 }
 
-// A fixed probe count keeps the covariance pass linear in the number of
-// edges. Thirty-two probes plus short Jacobi-preconditioned CG solves capture
-// the correlation correction and keep finite-probe undershoots rare without
-// making Laplace disproportionately expensive.
+// Thirty-two deterministic probes plus short Jacobi-preconditioned CG solves
+// capture the correlation correction and keep finite-probe undershoots rare
+// without making Laplace disproportionately expensive. Any entry that still
+// severely undershoots its Cauchy-Schwarz lower bound gets a targeted CG solve
+// (see `estimate_transformed_inverse_diagonal`).
 const VARIANCE_PROBES: usize = 32;
 const VARIANCE_CG_MAX_ITERATIONS: usize = 24;
 const VARIANCE_CG_TOL: f64 = 1e-6;
+const VARIANCE_REFINE_CG_MAX_ITERATIONS: usize = 100;
+// Refine only severe undershoots (< 25% of the Cauchy-Schwarz lower bound):
+// normal probe noise leaves many entries between 0.25× and 1× the bound, where
+// clamping up to the bound adds no solver cost while refining every one would
+// be expensive (though the bound itself can be loose on clustered graphs).
+const VARIANCE_REFINE_LOWER_BOUND_FACTOR: f64 = 0.25;
+// Hard cap on targeted CG refinements per fit so worst-case covariance work
+// stays strictly linear in O(#edges) even on pathological clustered graphs.
+const VARIANCE_MAX_REFINES: usize = 64;
 
-/// Linear-time Laplace fit of the model.
+/// Laplace fit of the model using matrix-free Newton-CG.
 ///
 /// Finds the posterior mode (MAP) by **Newton-CG** — conjugate gradient using
 /// Hessian-vector products, so the dense Hessian is never formed — and reads a
@@ -78,11 +88,13 @@ const VARIANCE_CG_TOL: f64 = 1e-6;
 /// the mode. The item covariance is transformed through the same mean-centering
 /// applied to the reported scores.
 ///
-/// Cost is O(#edges) per inner CG step and the covariance pass uses fixed
-/// probe/iteration counts, so it remains linear in problem size and uses linear
-/// memory. The covariance diagonal is approximate, but unlike diagonal Fisher it
-/// includes between-parameter correlations; the std only feeds selection
-/// weighting, not the ranking.
+/// Cost is O(#edges) per inner CG step with linear memory. The covariance pass
+/// uses a fixed number of probes plus at most `VARIANCE_MAX_REFINES` targeted
+/// CG solves for entries that severely undershoot their variance lower bound,
+/// keeping worst-case covariance work strictly linear in problem size. The
+/// covariance diagonal is approximate, but unlike diagonal Fisher it includes
+/// between-parameter correlations; the std only feeds CIs, selection weighting,
+/// and early stopping, not the ranking order.
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::needless_range_loop)]
 pub(crate) fn fit_linear(
@@ -343,12 +355,58 @@ fn estimate_transformed_inverse_diagonal(
         }
     }
 
+    let n = num_items as f64;
+    let item_factor = if num_items > 1 {
+        let f = 1.0 - 1.0 / n;
+        f * f
+    } else {
+        0.0
+    };
+    let mut undershoots: Vec<(f64, usize, f64)> = Vec::new();
     for index in 0..dim {
-        // A finite probe set can occasionally undershoot zero even though a
-        // covariance diagonal is non-negative. Clamp only at the mathematical
-        // boundary instead of falling back to diagonal Fisher.
-        baseline_diagonal[index] =
-            (baseline_diagonal[index] + correction[index] / probes as f64).max(0.0);
+        let estimate = baseline_diagonal[index] + correction[index] / probes as f64;
+        // By Cauchy-Schwarz, (T A⁻¹ Tᵀ)_ii >= ||T e_i||⁴ / (e_iᵀ Tᵀ A T e_i).
+        // For BT Hessians (where edge rows sum to 0 over items), that denominator
+        // is <= diagonal[i], so `lower_bound` is a lower bound on the true
+        // variance. Milder sub-bound estimates are clamped up to the mathematical
+        // boundary; severely undershot entries are queued for targeted CG solves.
+        let lower_bound = if index < num_items {
+            item_factor / diagonal[index]
+        } else {
+            1.0 / diagonal[index]
+        };
+        baseline_diagonal[index] = estimate.max(lower_bound);
+        if lower_bound > 0.0 && estimate < VARIANCE_REFINE_LOWER_BOUND_FACTOR * lower_bound {
+            undershoots.push((estimate / lower_bound, index, lower_bound));
+        }
+    }
+
+    if !undershoots.is_empty() {
+        // Refine the most severely undershot entries first, capped at
+        // `VARIANCE_MAX_REFINES` so worst-case work stays bounded; any entries
+        // beyond the cap remain clamped at their positive `lower_bound`.
+        if undershoots.len() > VARIANCE_MAX_REFINES {
+            undershoots.select_nth_unstable_by(VARIANCE_MAX_REFINES, |a, b| {
+                a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1))
+            });
+            undershoots.truncate(VARIANCE_MAX_REFINES);
+        }
+        let mut rhs = vec![0.0; dim];
+        let refine_cg_iters = max_cg_iterations.max(VARIANCE_REFINE_CG_MAX_ITERATIONS);
+        for &(_, index, lower_bound) in &undershoots {
+            rhs.fill(0.0);
+            rhs[index] = 1.0;
+            mean_center_prefix(&mut rhs, num_items);
+            let solution = preconditioned_conjugate_gradient(
+                hessvec,
+                &rhs,
+                diagonal,
+                refine_cg_iters,
+                cg_tol,
+            );
+            let refined: f64 = rhs.iter().zip(&solution).map(|(&a, &b)| a * b).sum();
+            baseline_diagonal[index] = refined.max(lower_bound);
+        }
     }
     baseline_diagonal
 }
@@ -561,5 +619,41 @@ mod tests {
         assert_eq!(f.bias_free[0].len(), 2, "two free slot advantages expected");
         assert!(f.bias_means[0] > 0.5, "slot-A advantage should be positive, got {}", f.bias_means[0]);
         assert!((f.means[0] - f.means[1]).abs() < 0.2, "strengths should stay close: {:?}", f.means);
+    }
+
+    #[test]
+    fn test_barbell_graph_refines_undershot_probe_variances() {
+        // Two 10-item cliques (0..10 and 10..20) joined by a single bridge (0, 10),
+        // every pair compared in both orders with 50/50 ties (182 edges).
+        // Strong intra-clique covariance causes 32 Hutchinson probes to undershoot
+        // zero on items 7 and 18; targeted CG solves recover their true std, while
+        // milder sub-bound estimates (such as items 3 and 16) clamp to the bound.
+        let mut edges: Vec<IndexedEdge> = Vec::new();
+        for i in 0..20usize {
+            for j in 0..20usize {
+                if i == j {
+                    continue;
+                }
+                if i / 10 == j / 10 || (i == 0 && j == 10) || (i == 10 && j == 0) {
+                    edges.push((i, j, 0.5, 0, 0, 1, 1.0));
+                }
+            }
+        }
+        assert_eq!(edges.len(), 182);
+
+        let f = fit_default(20, 1, &edges);
+        // From direct inversion of H = 0.11 I + 0.5 L followed by mean-centering:
+        // sqrt((H⁻¹)_ii - 1 / (20 * 0.11)) = 0.664035 for each non-bridge item.
+        let expected_non_bridge_std = 0.664035;
+        for &idx in &[7usize, 18usize] {
+            assert!(
+                (f.stds[idx] - expected_non_bridge_std).abs() < 1e-3,
+                "item {idx} std {} should match {expected_non_bridge_std}",
+                f.stds[idx],
+            );
+        }
+        for (idx, &s) in f.stds.iter().enumerate() {
+            assert!(s > 0.3, "item {idx} std unexpectedly tiny: {s}");
+        }
     }
 }
