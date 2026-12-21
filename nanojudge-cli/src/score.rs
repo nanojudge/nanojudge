@@ -3,7 +3,7 @@ use std::io::BufRead;
 use std::path::Path;
 
 use nanojudge_core::{
-    constants::{MAX_LINEUP_SIZE, MIN_LINEUP_SIZE},
+    constants::MAX_LINEUP_SIZE,
     run_scoring, judge_hash, lineup_verdict_to_edges, Edge, JudgeInfo, LineupVerdict, ScoringOptions,
 };
 
@@ -17,6 +17,10 @@ use crate::{
     DEFAULT_BIAS_PRIOR, DEFAULT_BIAS_PRIOR_TAU2, DEFAULT_CONFIDENCE_LEVEL, DEFAULT_PRIOR_TAU2,
     DEFAULT_REGULARIZATION_STRENGTH,
 };
+
+/// Lineup JSONL records (`items`/`ranking`/`place_probs`) are only valid for
+/// 3 or more items; 2-item judgements use the pairwise (`item1`/`item2`/`category_probs`) shape.
+const MIN_LINEUP_RECORD_SIZE: usize = 3;
 
 /// Programmatic scoring options for [`run_file`] and [`run_reader`].
 #[derive(Debug, Default, Clone)]
@@ -381,7 +385,21 @@ fn load_edges_from_reader(
         };
 
         if let Some(items_arr) = record["items"].as_array() {
-            // Lineup record
+            // Lineup record (3..=MAX_LINEUP_SIZE items; 2-item judgements use pairwise format)
+            if items_arr.len() == 2 {
+                if let Some(expected) = expected_lineup_size
+                    && expected != 2
+                {
+                    return Err(Error::Input(format!(
+                        "{}:{}: file has a 2-item lineup judgement but this run uses lineup size {}; a loaded file must match the run's lineup size",
+                        path.display(), line_num, expected
+                    )));
+                }
+                return Err(Error::Input(format!(
+                    "{}:{}: 2-item judgements must use pairwise format (item1, item2, category_probs), not lineup format",
+                    path.display(), line_num
+                )));
+            }
             let (ranking_arr, place_probs_arr) = match (record["ranking"].as_array(), record["place_probs"].as_array()) {
                 (Some(r), Some(p)) => (r, p),
                 _ => {
@@ -394,8 +412,8 @@ fn load_edges_from_reader(
                 reporter.line(&format!("Warning: {}:{}: items/ranking/place_probs length mismatch, skipping", path.display(), line_num));
                 continue;
             }
-            if !(MIN_LINEUP_SIZE..=MAX_LINEUP_SIZE).contains(&items_arr.len()) {
-                reporter.line(&format!("Warning: {}:{}: lineup size {} out of range ({}..={}), skipping", path.display(), line_num, items_arr.len(), MIN_LINEUP_SIZE, MAX_LINEUP_SIZE));
+            if !(MIN_LINEUP_RECORD_SIZE..=MAX_LINEUP_SIZE).contains(&items_arr.len()) {
+                reporter.line(&format!("Warning: {}:{}: lineup size {} out of range ({}..={}), skipping", path.display(), line_num, items_arr.len(), MIN_LINEUP_RECORD_SIZE, MAX_LINEUP_SIZE));
                 continue;
             }
             if let Some(expected) = expected_lineup_size
@@ -771,6 +789,30 @@ mod tests {
         assert_eq!(total, 1);
         assert_eq!(names, vec!["A", "B"]);
         assert_eq!(edges.len(), 1);
+    }
+
+    #[test]
+    fn test_two_item_lineup_record_rejected_with_line_number() {
+        let f = write_jsonl(&[
+            r#"{"refit":0,"item1":"A","item2":"B","item1_text_hash":"34482beefb0cc992","item2_text_hash":"b0e6004ac03e61d2","category_probs":[0.7,0.3],"judge_model":"m","judge_endpoint":"http://e","logprobs":false}"#,
+            r#"{"refit":0,"items":["A","B"],"item_text_hashes":["34482beefb0cc992","b0e6004ac03e61d2"],"ranking":[0,1],"place_probs":[1.0],"judge_model":"m","judge_endpoint":"http://e","logprobs":false}"#,
+        ]);
+        for expected in [None, Some(2)] {
+            let err = load_edges(f.path(), Some(1.0), &HashMap::new(), expected, &SilentReporter)
+                .expect_err("2-item lineup record must fail");
+            assert!(matches!(err, Error::Input(_)), "{err:?}");
+            let msg = err.to_string();
+            assert!(msg.contains(":2:") && msg.contains("pairwise format"), "{msg}");
+        }
+
+        let only_two = write_jsonl(&[
+            r#"{"refit":0,"items":["A","B"],"item_text_hashes":["34482beefb0cc992","b0e6004ac03e61d2"],"ranking":[0,1],"place_probs":[1.0],"judge_model":"m","judge_endpoint":"http://e","logprobs":false}"#,
+        ]);
+        let err = load_edges(only_two.path(), Some(1.0), &HashMap::new(), Some(3), &SilentReporter)
+            .expect_err("2-item lineup record must fail for lineup size 3");
+        assert!(matches!(err, Error::Input(_)), "{err:?}");
+        let msg = err.to_string();
+        assert!(msg.contains(":1:") && msg.contains("lineup size 3"), "{msg}");
     }
 
     #[test]

@@ -4174,4 +4174,61 @@ mod tests {
 
         lserver.abort();
     }
+
+    #[tokio::test]
+    async fn test_load_judgements_rejects_two_item_lineup_without_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("two.jsonl");
+        std::fs::write(
+            &path,
+            concat!(
+                r#"{"chat_template_kwargs":null,"criterion":"Best","deliberation":false,"#,
+                r#""hit_max_tokens":false,"judge_endpoint":"http://127.0.0.1:1","judge_model":"local","#,
+                r#""logprobs":false,"prompt_hash":"207eb873e16d0504","provider":null,"#,
+                r#""reasoning_effort":"none","refit":1,"retries_used":0,"reused":false,"#,
+                r#""temperature":0.0,"items":["A","B"],"item_text_hashes":["34482beefb0cc992","b0e6004ac03e61d2"],"#,
+                r#""ranking":[0,1],"place_probs":[1.0]}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+
+        // Both reuse-enabled (deliberation=false, temp=0, reasoning=none) and
+        // reuse-disabled (deliberation=true, temp=0.7) must return Error::Input
+        // naming line 1 instead of panicking.
+        for (deliberation, temperature) in [(false, 0.0), (true, 0.7)] {
+            let req = RankRequest {
+                items: vec![Item::from("A"), Item::from("B")],
+                criteria: vec!["Best".into()],
+                config: config::NanojudgeConfig {
+                    logprobs: Some(false),
+                    deliberation_enabled: Some(deliberation),
+                    judgements_per_item: Some(1),
+                    seed: Some(4),
+                    retries: Some(0),
+                    judge: Some(vec![config::JudgeConfig {
+                        endpoint: "http://127.0.0.1:1".into(),
+                        model: "local".into(),
+                        temperature: Some(temperature),
+                        reasoning_effort: Some("none".into()),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                },
+                load_judgements: Some(path.clone()),
+                skip_probe: true,
+                ..Default::default()
+            };
+
+            let err = run_request(req, Arc::new(AtomicBool::new(false)), Arc::new(SilentReporter))
+                .await
+                .unwrap_err();
+            assert!(matches!(err, Error::Input(_)), "deliberation={deliberation}: {err:?}");
+            let msg = err.to_string();
+            assert!(
+                msg.contains(":1:") && msg.contains("pairwise format"),
+                "deliberation={deliberation}: {msg}"
+            );
+        }
+    }
 }

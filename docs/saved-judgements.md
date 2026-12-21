@@ -67,7 +67,7 @@ Runs with `lineup_size` above 2 write a different shape, since a lineup has no f
   - `ranking`: the judge's ordering of the lineup, as indices into `items`, best first.
   - `place_probs`: one entry per place but the last, giving the probability the judge assigned that place's pick among the members not yet placed (all `1.0` in text mode).
 
-Pairwise runs are unaffected: a reader written against the two-item shape keeps working for `lineup_size = 2`.
+Pairwise runs are unaffected: a reader written against the two-item shape keeps working for `lineup_size = 2`. `nanojudge score` and `--load-judgements` reject 2-item records written in lineup format — 2-item judgements must use the pairwise `item1`/`item2`/`category_probs` shape.
 
 ### Repeated prompts
 
