@@ -154,10 +154,13 @@ pub struct ConfigArgs {
     pub deliberation: Option<bool>,
 
     /// Path to a custom prompt template file.
-    /// Pairwise templates must contain $criterion, $option1 and $option2;
-    /// $name1, $name2 and $length are optional. Lineup templates must contain
-    /// $criterion and one $option<letter> per item ($optionA through $optionI);
-    /// $length is optional.
+    /// Pairwise templates must contain $criterion, $option1 and $option2
+    /// ($name1, $name2 and $length are optional) and ask the judge to end with
+    /// "Verdict: Option 1" or "Verdict: Option 2". Lineup templates must contain
+    /// $criterion and one $option<letter> per item ($optionA through $optionI;
+    /// $length is optional) and ask the judge to end with one ordinal ranking
+    /// line per place (e.g. "First place is Option X" or "1st: Option X") with
+    /// no option mentions afterward.
     #[arg(long)]
     pub prompt_template: Option<PathBuf>,
 

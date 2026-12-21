@@ -55,8 +55,9 @@ const REQUIRED_VARIABLES: &[&str] = &["$criterion", "$option1", "$option2"];
 // rather than something the tool papers over.
 //
 // The judge ranks every option (first place through last); the parser reads the
-// trailing "Option <letter>" lines into a `LineupVerdict` (the ranking plus
-// each place's pick probability) that feeds `lineup_verdict_to_edges`.
+// final ordinal ranking block ("First place is Option <letter>" or "1st: Option
+// <letter>", one consecutive line per place) into a `LineupVerdict` (the ranking
+// plus each place's pick probability) that feeds `lineup_verdict_to_edges`.
 
 /// Option letters, in presentation order. Index 0 is slot A.
 pub const OPTION_LETTERS: [char; MAX_LINEUP_SIZE] =

@@ -142,9 +142,13 @@ const DEFAULT_CONFIG_TEMPLATE: &str = "\
 # concurrency = 16
 
 # Path to a custom prompt template file.
-# Pairwise templates must contain $criterion, $option1 and $option2
-# ($name1, $name2 and $length are optional). Lineup templates must contain
-# $criterion and $optionA through the letter for the lineup size.
+# Pairwise templates must contain $criterion, $option1 and $option2 ($name1,
+# $name2 and $length are optional) and ask the judge to end with
+# \"Verdict: Option 1\" or \"Verdict: Option 2\".
+# Lineup templates must contain $criterion and $optionA through the letter for
+# the lineup size ($length is optional) and ask the judge to end with one
+# ordinal ranking line per place (e.g. \"First place is Option X\" or
+# \"1st: Option X\", through the Nth place), with no option mentions afterward.
 # If not set, the built-in default prompt is used.
 # prompt_template = \"/path/to/my-prompt.txt\"
 

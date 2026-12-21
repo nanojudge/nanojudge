@@ -498,7 +498,8 @@ pub async fn judge_pair(
 /// Result of a single lineup judgement call.
 pub struct LineupJudgementResult {
     /// The judge's ranking and place probabilities, indexing into the lineup's
-    /// presentation order (slot A first). None if the response was unparseable.
+    /// presentation order (slot A first). None if the response was unparseable
+    /// or truncated (`hit_max_tokens`).
     pub verdict: Option<LineupVerdict>,
     /// The visible answer. None if the endpoint returned no content.
     pub response_text: Option<String>,
@@ -511,7 +512,8 @@ pub struct LineupJudgementResult {
 
 /// Send one HTTP request for a lineup judgement and parse the response into a
 /// verdict over the lineup's options. Returns Err only on HTTP/network
-/// failures; an unparseable ranking yields `Ok` with `verdict = None`.
+/// failures; an unparseable or truncated (`finish_reason == "length"`) ranking
+/// yields `Ok` with `verdict = None`.
 async fn send_lineup_judgement_request(
     client: &Client,
     config: &LlmConfig,
@@ -521,7 +523,12 @@ async fn send_lineup_judgement_request(
 ) -> Result<(Option<LineupVerdict>, LlmReply), LlmError> {
     let (reply, logprobs) = send_chat_raw(client, config, prompt).await?;
 
-    let verdict = if config.logprobs {
+    // A truncated response (`finish_reason == "length"`) cannot be trusted to
+    // hold a finished final ranking (e.g. an ordinal walkthrough cut off before
+    // the ranking block), so treat it as a parse failure.
+    let verdict = if reply.hit_max_tokens {
+        None
+    } else if config.logprobs {
         parse_lineup(&logprobs, lineup_size, min_logprob_coverage)
     } else {
         reply.content.as_deref().and_then(|content| parse_lineup_text(content, lineup_size))
@@ -781,5 +788,71 @@ mod tests {
             build_completions_url("https://api.deepinfra.com/v1/openai"),
             "https://api.deepinfra.com/v1/openai/chat/completions"
         );
+    }
+
+    #[tokio::test]
+    async fn test_lineup_rejects_truncated_response_even_with_ordinal_walkthrough() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn run_one(content: &str, finish_reason: &str) -> (Option<LineupVerdict>, LlmReply) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let body = serde_json::json!({
+                "choices": [{"message": {"content": content}, "finish_reason": finish_reason}],
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+
+            let client = Client::new();
+            let config = LlmConfig {
+                endpoint: format!("http://127.0.0.1:{port}"),
+                model: "mock".to_string(),
+                api_key: None,
+                temperature: 0.0,
+                presence_penalty: None,
+                top_p: None,
+                logprobs: false,
+                max_tokens: 48,
+                reasoning_effort: Some("none".to_string()),
+                chat_template_kwargs: None,
+                provider: None,
+                request_timeout: None,
+            };
+            let result = send_lineup_judgement_request(&client, &config, "prompt", 3, 0.95)
+                .await
+                .unwrap();
+            server.await.unwrap();
+            result
+        }
+
+        // Ordinal walkthrough cut off by max_tokens must yield verdict = None.
+        let walkthrough = "Let me look at each:\n\
+                           First: Option A: apple pie, rich\n\
+                           Second: Option B: sponge cake\n\
+                           Third: Option C: ice cream\n\n\
+                           The apple pie is";
+        let (verdict, reply) = run_one(walkthrough, "length").await;
+        assert!(verdict.is_none());
+        assert!(reply.hit_max_tokens);
+
+        // Complete ranking with finish_reason "stop" still parses.
+        let complete = "First place is Option C\nSecond place is Option B\nThird place is Option A";
+        let (verdict, reply) = run_one(complete, "stop").await;
+        assert_eq!(
+            verdict,
+            Some(LineupVerdict { ranking: vec![2, 1, 0], place_probs: vec![1.0, 1.0] })
+        );
+        assert!(!reply.hit_max_tokens);
     }
 }

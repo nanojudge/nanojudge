@@ -188,9 +188,8 @@ fn lineup_letter_to_index(c: char, lineup_size: usize) -> Option<usize> {
 }
 
 /// Find every standalone uppercase "\boption\b <seps> <A..I>" mention in `text`,
-/// returning `(letter_byte_pos, option_idx)` in order. Shared by both text mode
-/// and logprobs mode so the two parsers accept the exact same grammar.
-fn find_lineup_options(text: &str, lineup_size: usize) -> Vec<(usize, usize)> {
+/// returning `(option_word_start, letter_byte_pos, option_idx)` in order.
+fn find_lineup_options(text: &str, lineup_size: usize) -> Vec<(usize, usize, usize)> {
     let lower = text.to_ascii_lowercase();
     let bytes = text.as_bytes();
     let mut matches = Vec::new();
@@ -222,7 +221,7 @@ fn find_lineup_options(text: &str, lineup_size: usize) -> Vec<(usize, usize)> {
             // Must stand alone: next char is not alphanumeric (so "Option Also" is not A).
             let next = text[pos + c.len_utf8()..].chars().next();
             if next.is_none_or(|nc| !nc.is_alphanumeric()) {
-                matches.push((pos, idx));
+                matches.push((begin, pos, idx));
             }
         }
     }
@@ -230,12 +229,148 @@ fn find_lineup_options(text: &str, lineup_size: usize) -> Vec<(usize, usize)> {
     matches
 }
 
+const RANK_WORDS: [&str; MAX_LINEUP_SIZE] = [
+    "first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth",
+];
+
+const RANK_ORDINALS: [&str; MAX_LINEUP_SIZE] = [
+    "1st", "2nd", "3rd", "4th", "5th", "6th", "7th", "8th", "9th",
+];
+
+/// Strip a trailing ASCII keyword (case-insensitive) when it sits on a
+/// non-alphanumeric left boundary.
+fn strip_word_suffix<'a>(s: &'a str, word: &str) -> Option<&'a str> {
+    if s.len() < word.len() {
+        return None;
+    }
+    let split = s.len() - word.len();
+    if !s.is_char_boundary(split) || !s[split..].eq_ignore_ascii_case(word) {
+        return None;
+    }
+    let before = &s[..split];
+    if before.chars().next_back().is_some_and(char::is_alphanumeric) {
+        return None;
+    }
+    Some(before)
+}
+
+/// Parse an explicit ordinal rank marker (`First place is`, `1st:`, `2nd place:`,
+/// etc.) at the end of `prefix` (the part of a ranking line before `"Option <letter>"`).
+/// Rejects bare `"Option X"` lines and plain numbered lists (`1. Option X`) so
+/// introductory candidate lists can never be mistaken for a ranking.
+fn parse_ordinal_prefix(prefix: &str, lineup_size: usize) -> Option<usize> {
+    let mut rest = prefix.trim_end_matches([' ', '\t', '*', '_', ':', '-', '.', ')']);
+    if let Some(before) = strip_word_suffix(rest, "is") {
+        rest = before.trim_end_matches([' ', '\t', '*', '_', ':', '-']);
+    }
+    if let Some(before) = strip_word_suffix(rest, "place") {
+        rest = before.trim_end_matches([' ', '\t', '*', '_', ':', '-']);
+    }
+
+    let mut matched: Option<(usize, &str)> = None;
+    for rank in 0..lineup_size {
+        if let Some(before) = strip_word_suffix(rest, RANK_WORDS[rank])
+            .or_else(|| strip_word_suffix(rest, RANK_ORDINALS[rank]))
+        {
+            matched = Some((rank, before));
+            break;
+        }
+    }
+
+    let (rank, before_rank) = matched?;
+    let before_rank = before_rank.trim_end_matches([' ', '\t', '*', '_']);
+    let valid_lead = before_rank
+        .bytes()
+        .all(|b| matches!(b, b' ' | b'\t' | b'*' | b'_' | b'#' | b'-'))
+        || before_rank.ends_with(['.', '!', '?', ':', ')']);
+    valid_lead.then_some(rank)
+}
+
+struct ClassifiedLine {
+    /// Explicit ordinal rank line: `Some((rank_idx, letter_byte_pos, option_idx))`.
+    ordinal: Option<(usize, usize, usize)>,
+    /// True if this line contained any standalone `"Option <A..I>"` mention.
+    has_option: bool,
+}
+
+fn classify_lineup_line(line: &str, line_start: usize, lineup_size: usize) -> ClassifiedLine {
+    let matches = find_lineup_options(line, lineup_size);
+    let Some(&(opt_start, letter_rel, opt_idx)) = matches.last() else {
+        return ClassifiedLine { ordinal: None, has_option: false };
+    };
+    let tail = &line[letter_rel + 1..];
+    let clean_tail = tail
+        .bytes()
+        .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'*' | b'_' | b'.' | b':'));
+    let delimited_note_tail = tail
+        .trim_start_matches([' ', '\t', '*', '_'])
+        .starts_with(['(', '-', '–', '—', ':']);
+
+    let ordinal = if clean_tail || delimited_note_tail {
+        parse_ordinal_prefix(&line[..opt_start], lineup_size)
+            .map(|rank| (rank, line_start + letter_rel, opt_idx))
+    } else {
+        None
+    };
+
+    ClassifiedLine { ordinal, has_option: true }
+}
+
+/// Extract the final complete ordinal ranking block from `text`, returning
+/// `lineup_size` pairs of `(letter_byte_pos, option_idx)` in rank order.
+/// Shared by both text mode and logprobs mode so both parsers accept the exact
+/// same grammar.
+///
+/// Requires `lineup_size` consecutive non-empty lines carrying explicit ordinal
+/// markers (`First`/`1st` through the `lineup_size`-th place in order). If any
+/// line after the last complete block mentions an option (`Option <A..I>`), the
+/// response is rejected rather than falling back to an earlier draft.
+fn find_lineup_ranking_block(text: &str, lineup_size: usize) -> Option<Vec<(usize, usize)>> {
+    let mut lines: Vec<ClassifiedLine> = Vec::new();
+    let mut offset = 0;
+    for raw_line in text.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if !line.trim().is_empty() {
+            lines.push(classify_lineup_line(line, offset, lineup_size));
+        }
+        offset += raw_line.len() + 1;
+    }
+
+    if lines.len() < lineup_size {
+        return None;
+    }
+
+    for start in (0..=lines.len() - lineup_size).rev() {
+        let end = start + lineup_size;
+        let window = &lines[start..end];
+        if window
+            .iter()
+            .enumerate()
+            .all(|(expected_rank, l)| matches!(l.ordinal, Some((r, _, _)) if r == expected_rank))
+        {
+            if lines[end..].iter().any(|l| l.has_option) {
+                return None;
+            }
+            return Some(
+                window
+                    .iter()
+                    .map(|l| {
+                        let (_, byte_pos, opt_idx) = l.ordinal.unwrap();
+                        (byte_pos, opt_idx)
+                    })
+                    .collect(),
+            );
+        }
+    }
+    None
+}
+
 /// Read a lineup response's logprobs into a [`LineupVerdict`]: the emitted
 /// ranking, plus each place's probability for its pick.
 ///
-/// Uses the exact same grammar as `parse_lineup_text`: take the LAST
-/// `lineup_size` standalone uppercase "Option <letter>" mentions (the trailing
-/// ranking block) and require them to be a full permutation of `0..lineup_size`.
+/// Uses the exact same grammar as `parse_lineup_text`: locate the final
+/// complete `lineup_size`-line ranking block and require its options to be a
+/// full permutation of `0..lineup_size`.
 ///
 /// Each ranking line's logprobs are the judge's top-1 distribution *conditional
 /// on the items ranked above it already being placed*. For every place but the
@@ -256,14 +391,10 @@ pub fn parse_lineup(
     }
 
     let (text, token_ends) = tokens_with_ends(logprobs);
-    let matches = find_lineup_options(&text, lineup_size);
-    if matches.len() < lineup_size {
-        return None;
-    }
-    let block = &matches[matches.len() - lineup_size..];
+    let block = find_lineup_ranking_block(&text, lineup_size)?;
 
     let mut seen = vec![false; lineup_size];
-    for &(_, letter) in block {
+    for &(_, letter) in &block {
         seen[letter] = true;
     }
     if !seen.iter().all(|&b| b) {
@@ -319,19 +450,15 @@ pub fn parse_lineup(
 
 /// Parse a lineup ranking from response text (--no-logprobs mode).
 ///
-/// Same rule as the logprob path: take the LAST `lineup_size` "Option <letter>"
-/// mentions (the trailing ranking block) and require them to be a distinct full
-/// ranking. Without logprobs every pick is hard, so each place's probability is
-/// 1.0 — the full ordering is kept, not just the winner. Returns None if a clean
-/// full ranking can't be read (throw it out).
+/// Same rule as the logprob path: locate the final complete `lineup_size`-line
+/// ranking block and require its options to be a distinct full ranking. Without
+/// logprobs every pick is hard, so each place's probability is 1.0 — the full
+/// ordering is kept, not just the winner. Returns None if a clean full ranking
+/// can't be read (throw it out).
 pub fn parse_lineup_text(text: &str, lineup_size: usize) -> Option<LineupVerdict> {
-    let matches = find_lineup_options(text, lineup_size);
-    if matches.len() < lineup_size {
-        return None;
-    }
-    let block = &matches[matches.len() - lineup_size..];
+    let block = find_lineup_ranking_block(text, lineup_size)?;
     let mut seen = vec![false; lineup_size];
-    for &(_, l) in block {
+    for &(_, l) in &block {
         seen[l] = true;
     }
     if !seen.iter().all(|&b| b) {
@@ -845,49 +972,48 @@ mod tests {
         // Model repeated the same option ("Option B" x3) instead of ranking — not
         // a distinct 1-2-3 ranking, so the whole judgement is thrown out.
         let lp = vec![
-            plain(" Option"), letter_tok(" B", 0.02, 0.97, 0.01), plain("\n"),
-            plain(" Option"), letter_tok(" B", 0.02, 0.97, 0.01), plain("\n"),
-            plain(" Option"), letter_tok(" B", 0.02, 0.97, 0.01),
+            plain("1st: Option"), letter_tok(" B", 0.02, 0.97, 0.01), plain("\n"),
+            plain("2nd: Option"), letter_tok(" B", 0.02, 0.97, 0.01), plain("\n"),
+            plain("3rd: Option"), letter_tok(" B", 0.02, 0.97, 0.01),
         ];
         assert!(parse_lineup(&lp, 3, 0.95).is_none());
     }
 
     #[test]
     fn test_parse_lineup_text_rejects_repeated_option() {
-        assert!(parse_lineup_text("analysis\n\nOption B\nOption B\nOption B", 3).is_none());
+        assert!(parse_lineup_text("analysis\n\n1st: Option B\n2nd: Option B\n3rd: Option B", 3).is_none());
     }
 
     #[test]
     fn test_parse_lineup_rejects_fewer_than_three() {
         // Only two clean results → cannot form a full ranking → throw out.
         let lp = vec![
-            plain(" Option"), letter_tok(" A", 0.9, 0.05, 0.05), plain("\n"),
-            plain(" Option"), letter_tok(" B", 0.05, 0.9, 0.05),
+            plain("1st: Option"), letter_tok(" A", 0.9, 0.05, 0.05), plain("\n"),
+            plain("2nd: Option"), letter_tok(" B", 0.05, 0.9, 0.05),
         ];
         assert!(parse_lineup(&lp, 3, 0.95).is_none());
     }
 
     #[test]
-    fn test_parse_lineup_bare_option_lines() {
-        // Model dropped the "Nth:" prefixes and ended with bare "Option X" lines.
-        // An earlier prose "Option C" mention must be ignored (last three win).
+    fn test_parse_lineup_rejects_bare_and_numbered_option_lists() {
+        // Bare "Option X" lines and plain "1. Option X" lists have no ordinal
+        // rank marker and could be introductory candidate lists cut off at max_tokens.
         let lp = vec![
-            plain(" Option"), letter_tok(" C", 0.1, 0.2, 0.7), plain(" is"), plain(" best"), plain("."),
-            plain("\n"),
             plain(" Option"), letter_tok(" A", 0.9, 0.03, 0.07),
             plain("\n"),
             plain(" Option"), letter_tok(" B", 0.0001, 0.8, 0.2),
             plain("\n"),
             plain(" Option"), letter_tok(" C", 0.0, 0.0, 1.0),
         ];
-        let v = parse_lineup(&lp, 3, 0.95).expect("bare Option lines should parse");
-        assert_verdict(&v, &[0, 1, 2], &[0.9, 0.8]);
+        assert!(parse_lineup(&lp, 3, 0.95).is_none());
+        assert!(parse_lineup_text("The candidates are:\n- Option A\n- Option B\n- Option C", 3).is_none());
+        assert!(parse_lineup_text("Let me consider the options in turn:\n1. Option A\n2. Option B\n3. Option C", 3).is_none());
     }
 
     #[test]
     fn test_parse_lineup_ignores_prose_place_before_block() {
-        // "in the first place" style prose (an earlier "first" ordinal) must not
-        // derail the block — the LAST "1st"/"first" marker wins.
+        // "in the first place." prose immediately before "1st: Option A" on the
+        // same line must not derail parsing of the ordinal ranking block.
         let mut lp = vec![plain("in"), plain(" the"), plain(" first"), plain(" place"), plain(".")];
         lp.extend(lineup_logprobs());
         let v = parse_lineup(&lp, 3, 0.95).expect("should still find the final block");
@@ -1253,5 +1379,101 @@ mod tests {
         ];
         let v = parse_lineup(&lp, 3, 0.95).expect("bold block should survive trailing prose");
         assert_verdict(&v, &[0, 1, 2], &[0.9, 0.8]);
+    }
+
+    #[test]
+    fn test_parse_lineup_rejects_truncated_prose_discussion() {
+        // Exact repro: model discusses Option A, B, C in order and gets cut off
+        // before writing its ranking block. Must be rejected, not read as A > B > C.
+        let text = "Option A is bland. Option B is ok. Option C is easily the best. My ranking is";
+        assert!(parse_lineup_text(text, 3).is_none());
+
+        // Same prose in logprobs mode must also fail.
+        let lp = vec![
+            plain("Option"), letter_tok(" A", 0.99, 0.005, 0.005), plain(" is bland. "),
+            plain("Option"), letter_tok(" B", 0.005, 0.99, 0.005), plain(" is ok. "),
+            plain("Option"), letter_tok(" C", 0.005, 0.005, 0.99), plain(" is easily the best. My ranking is"),
+        ];
+        assert!(parse_lineup(&lp, 3, 0.95).is_none());
+
+        // One-per-line prose discussion is still prose, not a ranking block.
+        let multiline_prose = "Option A is bland.\nOption B is ok.\nOption C is easily the best.";
+        assert!(parse_lineup_text(multiline_prose, 3).is_none());
+
+        // Section headings separated by discussion paragraphs are not a ranking block.
+        let headings = "### Option A\nBland.\n\n### Option B\nOk.\n\n### Option C\nBest.\n\nMy ranking is";
+        assert!(parse_lineup_text(headings, 3).is_none());
+
+        // Option labels ending with colons are not bare ranking lines.
+        assert!(parse_lineup_text("Option A:\nOption B:\nOption C:", 3).is_none());
+
+        // An introductory numbered outline followed by truncated prose must not be
+        // misread as the final ranking.
+        let intro_list =
+            "Options to evaluate:\n1. Option A\n2. Option B\n3. Option C\n\n\
+             Option A is bland. Option B is ok. Option C is easily the best. My ranking is";
+        assert!(parse_lineup_text(intro_list, 3).is_none());
+
+        // Numbered prose notes (e.g. "1. Option A - bland") must not count as a ranking.
+        let numbered_notes =
+            "1. Option A - bland\n2. Option B - ok\n3. Option C - easily the best";
+        assert!(parse_lineup_text(numbered_notes, 3).is_none());
+    }
+
+    #[test]
+    fn test_parse_lineup_rejects_incomplete_final_block_without_fallback() {
+        // Truncated ranking block after prose must not borrow an option from prose.
+        let partial_after_prose =
+            "Option A is bland. Option B is ok. Option C is easily the best.\n\n\
+             First place is Option C\nSecond place is Option B";
+        assert!(parse_lineup_text(partial_after_prose, 3).is_none());
+
+        // An incomplete second ranking block must not fall back to an earlier draft.
+        let truncated_revision =
+            "First place is Option A\nSecond place is Option B\nThird place is Option C\n\
+             Actually, let me revise:\n\
+             First place is Option C\nSecond place is Option B";
+        assert!(parse_lineup_text(truncated_revision, 3).is_none());
+
+        // A draft followed by a revision in a non-ordinal format (numbered list
+        // or markdown table) must be rejected rather than silently returning the draft.
+        let draft_then_numbered =
+            "Draft:\nFirst place is Option A\nSecond place is Option B\nThird place is Option C\n\n\
+             Actually:\n1. Option C\n2. Option B\n3. Option A";
+        assert!(parse_lineup_text(draft_then_numbered, 3).is_none());
+
+        let draft_then_table =
+            "First place is Option A\nSecond place is Option B\nThird place is Option C\n\n\
+             Revised ranking:\n| Rank | Pick |\n| 1 | Option C |\n| 2 | Option B |\n| 3 | Option A |";
+        assert!(parse_lineup_text(draft_then_table, 3).is_none());
+    }
+
+    #[test]
+    fn test_parse_lineup_complete_ranking_after_opposite_discussion_wins() {
+        let text = "Option A is bland. Option B is ok. Option C is easily the best.\n\n\
+                    First place is Option C\n\
+                    Second place is Option B\n\
+                    Third place is Option A";
+        assert_eq!(
+            parse_lineup_text(text, 3),
+            Some(LineupVerdict { ranking: vec![2, 1, 0], place_probs: vec![1.0, 1.0] })
+        );
+
+        // Draft ordinal block revised with parenthetical/dash/colon notes and header prefix.
+        let draft_then_annotated =
+            "Draft:\nFirst place is Option A\nSecond place is Option B\nThird place is Option C\n\n\
+             Final ranking: First place is Option C (actually best)\n\
+             Second place is Option B - solid\n\
+             Third place is Option A: weak";
+        assert_eq!(
+            parse_lineup_text(draft_then_annotated, 3),
+            Some(LineupVerdict { ranking: vec![2, 1, 0], place_probs: vec![1.0, 1.0] })
+        );
+
+        let paren_list = "1) First place is Option C\n2) Second place is Option B\n3) Third place is Option A";
+        assert_eq!(
+            parse_lineup_text(paren_list, 3),
+            Some(LineupVerdict { ranking: vec![2, 1, 0], place_probs: vec![1.0, 1.0] })
+        );
     }
 }
