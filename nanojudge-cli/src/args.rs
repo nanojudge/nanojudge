@@ -213,7 +213,7 @@ pub struct ConfigArgs {
     pub emit_interim_rankings: Option<bool>,
 
     /// Save successful judgements to a JSONL file.
-    /// Bare flag: saves to judgements-{timestamp}.jsonl in the current directory.
+    /// Bare flag: saves to judgements-{timestamp}.jsonl (adding -2, -3, ... on collision) in the current directory.
     /// With a path: saves to that file (or auto-generates a name if path is a directory).
     /// By default saves metadata and verdicts but no text; add --save-prompt-text,
     /// --save-response-text and --save-reasoning-text to include it.
@@ -244,7 +244,7 @@ pub struct ConfigArgs {
     pub verbose: Option<bool>,
 
     /// Save failed judgements (unparseable responses) to a JSONL file.
-    /// Bare flag: saves to failures-{timestamp}.jsonl in the current directory.
+    /// Bare flag: saves to failures-{timestamp}.jsonl (adding -2, -3, ... on collision) in the current directory.
     /// With a path: saves to that file (or auto-generates a name if path is a directory).
     /// Always includes the prompt, response and reasoning text for debugging.
     #[arg(long, num_args = 0..=1, default_missing_value = ".")]

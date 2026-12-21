@@ -6,6 +6,7 @@
 
 ```bash
 # Save successful judgements to judgements-{timestamp}.jsonl in the current directory
+# (adds -2, -3, ... if that name is already taken)
 nanojudge rank ... --save-successful-judgements
 
 # Save to a specific file
@@ -18,7 +19,7 @@ nanojudge rank ... --save-successful-judgements --save-failed-judgements
 nanojudge rank ... --save-successful-judgements --save-prompt-text --save-response-text --save-reasoning-text
 ```
 
-Lines are flushed immediately, so you can follow a run with `tail -f`.
+Lines are flushed immediately, so you can follow a run with `tail -f`. When saving to a directory, each run creates a fresh file (appending `-2`, `-3`, … on collision, shared between judgements and failures when both are auto-named); passing an explicit filename appends to it.
 
 ## Record format
 

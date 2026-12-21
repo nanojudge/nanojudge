@@ -306,13 +306,17 @@ fn loaded_lineup_result(loaded: LoadedReuse) -> LineupJudgementResult {
     }
 }
 
-fn resolve_save_path(path: &Path, prefix: &str) -> crate::Result<PathBuf> {
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|e| Error::Io(format!("system clock is before 1970: {e}")))?
-        .as_secs();
+#[derive(Debug, PartialEq, Eq)]
+enum SaveTarget {
+    /// Directory: reserve a fresh `{prefix}-{ts}[-{n}].jsonl` via exclusive creation.
+    Directory(PathBuf),
+    /// Explicit file path: open for append (preserving deliberate appends to existing files).
+    File(PathBuf),
+}
+
+fn resolve_save_target(path: &Path) -> crate::Result<SaveTarget> {
     if path.is_dir() {
-        Ok(path.join(format!("{prefix}-{ts}.jsonl")))
+        Ok(SaveTarget::Directory(path.to_path_buf()))
     } else {
         // A bare filename has an empty parent, not None; treat it as ".".
         let parent = match path.parent() {
@@ -322,7 +326,52 @@ fn resolve_save_path(path: &Path, prefix: &str) -> crate::Result<PathBuf> {
         if !parent.exists() {
             return Err(Error::Io(format!("Directory {} does not exist", parent.display())));
         }
-        Ok(path.to_path_buf())
+        Ok(SaveTarget::File(path.to_path_buf()))
+    }
+}
+
+fn open_save_target(target: SaveTarget, prefix: &str, timestamp: u64) -> crate::Result<JsonlWriter> {
+    match target {
+        SaveTarget::Directory(dir) => JsonlWriter::create_unique(&dir, prefix, timestamp),
+        SaveTarget::File(path) => JsonlWriter::open(path),
+    }
+}
+
+fn open_save_targets(
+    save_target: Option<SaveTarget>,
+    failures_target: Option<SaveTarget>,
+    timestamp: u64,
+) -> crate::Result<(Option<JsonlWriter>, Option<JsonlWriter>)> {
+    match (save_target, failures_target) {
+        (Some(SaveTarget::Directory(save_dir)), Some(SaveTarget::Directory(failures_dir))) => {
+            let (save, failures) = JsonlWriter::create_unique_pair(
+                &save_dir,
+                "judgements",
+                &failures_dir,
+                "failures",
+                timestamp,
+            )?;
+            Ok((Some(save), Some(failures)))
+        }
+        (save_target, failures_target) => {
+            let created_generated_save = matches!(save_target, Some(SaveTarget::Directory(_)));
+            let save_file = save_target
+                .map(|t| open_save_target(t, "judgements", timestamp))
+                .transpose()?;
+            let failures_file = match failures_target {
+                Some(target) => match open_save_target(target, "failures", timestamp) {
+                    Ok(writer) => Some(writer),
+                    Err(e) => {
+                        return Err(match save_file {
+                            Some(writer) if created_generated_save => writer.remove_after_error(e),
+                            _ => e,
+                        });
+                    }
+                },
+                None => None,
+            };
+            Ok((save_file, failures_file))
+        }
     }
 }
 
@@ -821,42 +870,37 @@ async fn setup_run(
         (None, Vec::new())
     };
 
-    // Resolve and open save files only after all startup validation (including
-    // --load-judgements) succeeds, so failed runs leave no empty files behind.
-    // Both paths are resolved before opening either so a bad failures path does
-    // not leave an orphaned judgements file.
-    let save_path = resolved
+    // Validate and open save files only after all startup validation (including
+    // --load-judgements) succeeds. Both targets are validated before opening
+    // either. If opening the failures file still fails after reserving an
+    // auto-generated judgements file, that empty file is removed (explicit
+    // user-named files are never deleted on cleanup).
+    let save_target = resolved
         .save_successful_judgements
         .as_deref()
-        .map(|p| resolve_save_path(p, "judgements"))
+        .map(resolve_save_target)
         .transpose()?;
-    let failures_path = resolved
+    let failures_target = resolved
         .save_failed_judgements
         .as_deref()
-        .map(|p| resolve_save_path(p, "failures"))
+        .map(resolve_save_target)
         .transpose()?;
 
-    let save_file = match save_path {
-        Some(path) => {
-            let writer = JsonlWriter::open(path)?;
-            if resolved.verbose {
-                reporter.line(&format!("Saving successful judgements to {}", writer.path().display()));
-            }
-            Some(writer)
-        }
-        None => None,
-    };
+    let save_timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| Error::Io(format!("system clock is before 1970: {e}")))?
+        .as_secs();
 
-    let failures_file = match failures_path {
-        Some(path) => {
-            let writer = JsonlWriter::open(path)?;
-            if resolved.verbose {
-                reporter.line(&format!("Saving failed judgements to {}", writer.path().display()));
-            }
-            Some(writer)
+    let (save_file, failures_file) = open_save_targets(save_target, failures_target, save_timestamp)?;
+
+    if resolved.verbose {
+        if let Some(ref writer) = save_file {
+            reporter.line(&format!("Saving successful judgements to {}", writer.path().display()));
         }
-        None => None,
-    };
+        if let Some(ref writer) = failures_file {
+            reporter.line(&format!("Saving failed judgements to {}", writer.path().display()));
+        }
+    }
 
     // Scoring options are constant across refits apart from `selection_seed`,
     // so build them once and share them between the pre-loop priming pass and
@@ -2454,28 +2498,62 @@ mod tests {
     use std::io::Write;
 
     #[test]
-    fn test_resolve_save_path_bare_filename() {
+    fn test_resolve_save_target_bare_filename() {
         // Path::parent() of "x.jsonl" is Some(""), not None. The empty
         // parent must resolve to "." rather than failing the exists check.
-        let resolved = resolve_save_path(Path::new("x.jsonl"), "judgements").unwrap();
-        assert_eq!(resolved, PathBuf::from("x.jsonl"));
+        let resolved = resolve_save_target(Path::new("x.jsonl")).unwrap();
+        assert_eq!(resolved, SaveTarget::File(PathBuf::from("x.jsonl")));
     }
 
     #[test]
-    fn test_resolve_save_path_explicit_file_in_existing_dir() {
+    fn test_resolve_save_target_explicit_file_in_existing_dir() {
         let dir = std::env::temp_dir();
         let file = dir.join("nanojudge-resolve-save-path-test.jsonl");
-        let resolved = resolve_save_path(&file, "judgements").unwrap();
-        assert_eq!(resolved, file);
+        let resolved = resolve_save_target(&file).unwrap();
+        assert_eq!(resolved, SaveTarget::File(file));
     }
 
     #[test]
-    fn test_resolve_save_path_directory_gets_timestamped_name() {
-        let dir = std::env::temp_dir();
-        let resolved = resolve_save_path(&dir, "judgements").unwrap();
-        assert_eq!(resolved.parent(), Some(dir.as_path()));
-        let name = resolved.file_name().unwrap().to_str().unwrap();
-        assert!(name.starts_with("judgements-") && name.ends_with(".jsonl"), "{name}");
+    fn test_open_save_target_directory_avoids_collision_and_explicit_file_appends() {
+        let dir = tempfile::tempdir().unwrap();
+        let ts = 1_700_000_000;
+
+        // Directory target with a fixed clock creates two distinct one-line files.
+        let t1 = resolve_save_target(dir.path()).unwrap();
+        let t2 = resolve_save_target(dir.path()).unwrap();
+        let mut w1 = open_save_target(t1, "judgements", ts).unwrap();
+        let mut w2 = open_save_target(t2, "judgements", ts).unwrap();
+        assert_ne!(w1.path(), w2.path());
+        assert_eq!(w1.path().parent(), Some(dir.path()));
+        assert_eq!(w2.path().parent(), Some(dir.path()));
+        let n1 = w1.path().file_name().unwrap().to_str().unwrap();
+        let n2 = w2.path().file_name().unwrap().to_str().unwrap();
+        assert_eq!(n1, "judgements-1700000000.jsonl");
+        assert_eq!(n2, "judgements-1700000000-2.jsonl");
+        w1.append(&serde_json::json!({"run": 1})).unwrap();
+        w2.append(&serde_json::json!({"run": 2})).unwrap();
+        assert_eq!(std::fs::read_to_string(w1.path()).unwrap().lines().count(), 1);
+        assert_eq!(std::fs::read_to_string(w2.path()).unwrap().lines().count(), 1);
+
+        // Explicit file target preserves deliberate appending across runs.
+        let explicit = dir.path().join("combined.jsonl");
+        let mut e1 = open_save_target(resolve_save_target(&explicit).unwrap(), "judgements", ts).unwrap();
+        e1.append(&serde_json::json!({"run": 1})).unwrap();
+        drop(e1);
+        let mut e2 = open_save_target(resolve_save_target(&explicit).unwrap(), "judgements", ts).unwrap();
+        e2.append(&serde_json::json!({"run": 2})).unwrap();
+        drop(e2);
+        assert_eq!(std::fs::read_to_string(&explicit).unwrap().lines().count(), 2);
+
+        // Saving both judgements and failures to directories keeps their collision suffixes matched.
+        let (j_pair, f_pair) = open_save_targets(
+            Some(resolve_save_target(dir.path()).unwrap()),
+            Some(resolve_save_target(dir.path()).unwrap()),
+            ts,
+        )
+        .unwrap();
+        assert_eq!(j_pair.unwrap().path(), dir.path().join("judgements-1700000000-3.jsonl"));
+        assert_eq!(f_pair.unwrap().path(), dir.path().join("failures-1700000000-3.jsonl"));
     }
 
     #[test]
@@ -3030,7 +3108,7 @@ mod tests {
 
     #[test]
     fn test_error_categories_for_rank_helpers() {
-        let err = resolve_save_path(Path::new("/nonexistent-nanojudge-dir/out.jsonl"), "judgements").unwrap_err();
+        let err = resolve_save_target(Path::new("/nonexistent-nanojudge-dir/out.jsonl")).unwrap_err();
         assert!(matches!(err, Error::Io(_)), "{err:?}");
 
         let err = sort_and_dedup_items(
@@ -3490,6 +3568,26 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, Error::Io(_)), "{err:?}");
         assert!(!judgements_path.exists());
+
+        // 4. If opening failures_file fails after an auto-generated judgements file
+        //    is reserved in a directory, the empty generated file is cleaned up.
+        let auto_dir = dir.path().join("auto-logs");
+        std::fs::create_dir(&auto_dir).unwrap();
+        let file_as_parent = dir.path().join("not-a-dir");
+        std::fs::write(&file_as_parent, b"").unwrap();
+        let err = run_request(
+            make_req(
+                None,
+                Some(auto_dir.clone()),
+                Some(file_as_parent.join("failures.jsonl")),
+            ),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(SilentReporter),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::Io(_)), "{err:?}");
+        assert!(std::fs::read_dir(&auto_dir).unwrap().next().is_none());
     }
 
     #[tokio::test]

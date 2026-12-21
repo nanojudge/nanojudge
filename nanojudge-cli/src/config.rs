@@ -240,7 +240,7 @@ const DEFAULT_CONFIG_TEMPLATE: &str = "\
 # live_top = 10
 
 # Save successful judgements to a JSONL file. Value is a path.
-# Use \".\" for the current directory (auto-generates judgements-{timestamp}.jsonl).
+# Use \".\" for the current directory (auto-generates judgements-{timestamp}.jsonl, adding -2, -3, ... on collision).
 # A directory path auto-generates a filename inside it.
 # By default saves metadata and verdicts but no text; see the three
 # save_*_text settings below.
@@ -266,7 +266,7 @@ const DEFAULT_CONFIG_TEMPLATE: &str = "\
 # verbose = false
 
 # Save failed judgements (unparseable responses) to a JSONL file. Value is a path.
-# Use \".\" for the current directory (auto-generates failures-{timestamp}.jsonl).
+# Use \".\" for the current directory (auto-generates failures-{timestamp}.jsonl, adding -2, -3, ... on collision).
 # A directory path auto-generates a filename inside it.
 # Always includes the prompt, response and reasoning text for debugging.
 # Omit or comment out to disable.

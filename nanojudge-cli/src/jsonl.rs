@@ -20,6 +20,92 @@ impl JsonlWriter {
         Ok(Self { path, file })
     }
 
+    fn try_create_new(path: PathBuf) -> std::io::Result<Self> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .append(true)
+            .create_new(true)
+            .open(&path)?;
+        Ok(Self { path, file })
+    }
+
+    /// Create a new uniquely named JSONL file in `dir` (`{prefix}-{timestamp}.jsonl`,
+    /// or `{prefix}-{timestamp}-2.jsonl`, `-3.jsonl`, ... on collision) using
+    /// exclusive creation so concurrent or same-second runs never share an
+    /// automatically named file.
+    pub(crate) fn create_unique(dir: &Path, prefix: &str, timestamp: u64) -> crate::Result<Self> {
+        for attempt in 1usize.. {
+            let path = unique_jsonl_path(dir, prefix, timestamp, attempt);
+            match Self::try_create_new(path.clone()) {
+                Ok(writer) => return Ok(writer),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(Error::Io(format!("Failed to create {}: {e}", path.display())));
+                }
+            }
+        }
+        unreachable!("usize attempt loop exhausted")
+    }
+
+    /// Create a pair of uniquely named JSONL files that share the same collision
+    /// suffix (`{prefix1}-{timestamp}[-{n}].jsonl` and `{prefix2}-{timestamp}[-{n}].jsonl`).
+    /// If the second name is already taken, the first file is removed and both
+    /// advance to the next suffix so a run's two files stay matched by name.
+    pub(crate) fn create_unique_pair(
+        dir1: &Path,
+        prefix1: &str,
+        dir2: &Path,
+        prefix2: &str,
+        timestamp: u64,
+    ) -> crate::Result<(Self, Self)> {
+        for attempt in 1usize.. {
+            let path1 = unique_jsonl_path(dir1, prefix1, timestamp, attempt);
+            let writer1 = match Self::try_create_new(path1.clone()) {
+                Ok(writer) => writer,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(Error::Io(format!("Failed to create {}: {e}", path1.display())));
+                }
+            };
+
+            let path2 = unique_jsonl_path(dir2, prefix2, timestamp, attempt);
+            match Self::try_create_new(path2.clone()) {
+                Ok(writer2) => return Ok((writer1, writer2)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let path1 = writer1.path;
+                    drop(writer1.file);
+                    std::fs::remove_file(&path1).map_err(|remove_err| {
+                        Error::Io(format!(
+                            "Failed to remove {} while retrying collision on {}: {remove_err}",
+                            path1.display(),
+                            path2.display()
+                        ))
+                    })?;
+                    continue;
+                }
+                Err(e) => {
+                    let cause = Error::Io(format!("Failed to create {}: {e}", path2.display()));
+                    return Err(writer1.remove_after_error(cause));
+                }
+            }
+        }
+        unreachable!("usize attempt loop exhausted")
+    }
+
+    /// Close and delete this newly created file, appending any removal failure
+    /// to `cause` so cleanup errors are never silently dropped.
+    pub(crate) fn remove_after_error(self, cause: Error) -> Error {
+        let path = self.path;
+        drop(self.file);
+        match std::fs::remove_file(&path) {
+            Ok(()) => cause,
+            Err(remove_err) => Error::Io(format!(
+                "{cause}. Removing the empty {} also failed: {remove_err}",
+                path.display()
+            )),
+        }
+    }
+
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }
@@ -27,6 +113,15 @@ impl JsonlWriter {
     pub(crate) fn append(&mut self, value: &serde_json::Value) -> crate::Result<()> {
         append_jsonl_line(&mut self.file, &self.path, value).map_err(Error::Io)
     }
+}
+
+fn unique_jsonl_path(dir: &Path, prefix: &str, timestamp: u64, attempt: usize) -> PathBuf {
+    let name = if attempt == 1 {
+        format!("{prefix}-{timestamp}.jsonl")
+    } else {
+        format!("{prefix}-{timestamp}-{attempt}.jsonl")
+    };
+    dir.join(name)
 }
 
 /// A file that can inspect its end and be cut back to an earlier length, so a
@@ -260,5 +355,136 @@ mod tests {
         // Append mode writes at the new end of the file, not the old one.
         writer.append(&serde_json::json!({"c": 3})).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"a\":1}\n{\"c\":3}\n");
+    }
+
+    #[test]
+    fn test_jsonl_writer_create_unique_avoids_collisions_and_keeps_append_semantics() {
+        let dir = tempfile::tempdir().unwrap();
+        let ts = 1_700_000_000;
+
+        let mut w1 = JsonlWriter::create_unique(dir.path(), "judgements", ts).unwrap();
+        let mut w2 = JsonlWriter::create_unique(dir.path(), "judgements", ts).unwrap();
+        let mut w3 = JsonlWriter::create_unique(dir.path(), "judgements", ts).unwrap();
+
+        assert_eq!(w1.path(), dir.path().join("judgements-1700000000.jsonl"));
+        assert_eq!(w2.path(), dir.path().join("judgements-1700000000-2.jsonl"));
+        assert_eq!(w3.path(), dir.path().join("judgements-1700000000-3.jsonl"));
+
+        w1.append(&serde_json::json!({"run": 1})).unwrap();
+        w2.append(&serde_json::json!({"run": 2})).unwrap();
+        w3.append(&serde_json::json!({"run": 3})).unwrap();
+
+        assert_eq!(std::fs::read_to_string(w1.path()).unwrap(), "{\"run\":1}\n");
+        assert_eq!(std::fs::read_to_string(w2.path()).unwrap(), "{\"run\":2}\n");
+        assert_eq!(std::fs::read_to_string(w3.path()).unwrap(), "{\"run\":3}\n");
+
+        // Verify append-mode truncation recovery works on create_unique files too.
+        let len_before = w1.file.current_len().unwrap();
+        w1.file.write_all(b"{\"partial\"").unwrap();
+        w1.file.truncate_to(len_before).unwrap();
+        w1.append(&serde_json::json!({"run": 4})).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(w1.path()).unwrap(),
+            "{\"run\":1}\n{\"run\":4}\n"
+        );
+
+        // Concurrent calls with the same timestamp must all reserve distinct files.
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let b = barrier.clone();
+                let d = dir.path().to_path_buf();
+                std::thread::spawn(move || {
+                    b.wait();
+                    let mut w = JsonlWriter::create_unique(&d, "failures", ts).unwrap();
+                    w.append(&serde_json::json!({"worker": i})).unwrap();
+                    w.path().to_path_buf()
+                })
+            })
+            .collect();
+        let paths: std::collections::HashSet<PathBuf> =
+            handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(paths.len(), 8);
+        for p in &paths {
+            assert_eq!(std::fs::read_to_string(p).unwrap().lines().count(), 1);
+        }
+    }
+
+    #[test]
+    fn test_jsonl_writer_create_unique_pair_shares_suffix_and_cleans_up_on_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let ts = 1_700_000_000;
+
+        // Pre-existing judgements file only: pair skips suffix 1 and gets -2 for both.
+        let _solo = JsonlWriter::create_unique(dir.path(), "judgements", ts).unwrap();
+        let (j1, f1) =
+            JsonlWriter::create_unique_pair(dir.path(), "judgements", dir.path(), "failures", ts)
+                .unwrap();
+        assert_eq!(j1.path(), dir.path().join("judgements-1700000000-2.jsonl"));
+        assert_eq!(f1.path(), dir.path().join("failures-1700000000-2.jsonl"));
+        assert!(!dir.path().join("failures-1700000000.jsonl").exists());
+
+        // Pre-existing failures file only (separate dir): attempt 1 creates judgements-ts,
+        // collides on failures-ts, removes judgements-ts, and gets -2 for both.
+        let dir2 = tempfile::tempdir().unwrap();
+        let _solo_fail = JsonlWriter::create_unique(dir2.path(), "failures", ts).unwrap();
+        let (j2, f2) =
+            JsonlWriter::create_unique_pair(dir2.path(), "judgements", dir2.path(), "failures", ts)
+                .unwrap();
+        assert_eq!(j2.path(), dir2.path().join("judgements-1700000000-2.jsonl"));
+        assert_eq!(f2.path(), dir2.path().join("failures-1700000000-2.jsonl"));
+        assert!(!dir2.path().join("judgements-1700000000.jsonl").exists());
+
+        // Concurrent paired reservations must each get matching suffixes.
+        let dir3 = tempfile::tempdir().unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let b = barrier.clone();
+                let d = dir3.path().to_path_buf();
+                std::thread::spawn(move || {
+                    b.wait();
+                    let (j, f) = JsonlWriter::create_unique_pair(&d, "judgements", &d, "failures", ts)
+                        .unwrap();
+                    let j_name = j.path().file_name().unwrap().to_str().unwrap().to_string();
+                    let f_name = f.path().file_name().unwrap().to_str().unwrap().to_string();
+                    (j_name, f_name)
+                })
+            })
+            .collect();
+        let pairs: std::collections::HashSet<(String, String)> =
+            handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(pairs.len(), 8);
+        for (j_name, f_name) in &pairs {
+            assert_eq!(
+                j_name.strip_prefix("judgements"),
+                f_name.strip_prefix("failures"),
+                "mismatched pair: {j_name} vs {f_name}"
+            );
+        }
+
+        // Non-collision error on the second directory removes the empty first file.
+        let good_dir = dir.path().join("good");
+        std::fs::create_dir(&good_dir).unwrap();
+        let missing_dir = dir.path().join("no-such-dir");
+        let err = JsonlWriter::create_unique_pair(&good_dir, "judgements", &missing_dir, "failures", ts)
+            .err()
+            .expect("nonexistent second dir must fail");
+        assert!(matches!(err, Error::Io(_)), "{err:?}");
+        assert!(
+            std::fs::read_dir(&good_dir).unwrap().next().is_none(),
+            "empty judgements file must be removed when creating failures file fails"
+        );
+
+        // If removing the empty file also fails, remove_after_error reports both errors.
+        let orphan = JsonlWriter::create_unique(&good_dir, "judgements", ts).unwrap();
+        let orphan_path = orphan.path().to_path_buf();
+        std::fs::remove_file(&orphan_path).unwrap();
+        let combined = orphan.remove_after_error(Error::Io("outer failure".into()));
+        assert!(
+            combined.to_string().contains("outer failure")
+                && combined.to_string().contains("Removing the empty"),
+            "{combined}"
+        );
     }
 }
