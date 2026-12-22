@@ -401,7 +401,7 @@ pub fn resolve_judges(
         });
     }
 
-    if judges.iter().map(|j| j.weight).sum::<f64>() <= 0.0 {
+    if !judges.iter().any(|j| j.weight > 0.0) {
         return Err(Error::Config("At least one judge must have positive weight.".into()));
     }
 
@@ -1245,5 +1245,45 @@ mod tests {
         let judges = resolve_judges(&cli, &cfg, None, false, 2, &cap).unwrap();
         assert_eq!(judges[0].temperature_jitter, 0.1);
         assert!(cap.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_judge_weight_validation_handles_zero_and_large_finite_weights() {
+        let cli = ConfigArgs::default();
+        let make_two = |w1: f64, w2: f64| NanojudgeConfig {
+            judge: Some(vec![
+                JudgeConfig {
+                    endpoint: "http://127.0.0.1:1".into(),
+                    model: "one".into(),
+                    weight: Some(w1),
+                    temperature: Some(0.0),
+                    reasoning_effort: Some("none".into()),
+                    ..Default::default()
+                },
+                JudgeConfig {
+                    endpoint: "http://127.0.0.1:1".into(),
+                    model: "two".into(),
+                    weight: Some(w2),
+                    temperature: Some(0.0),
+                    reasoning_effort: Some("none".into()),
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        };
+
+        // All-zero weights must fail.
+        let err = resolve_judges(&cli, &make_two(0.0, 0.0), None, false, 2, &SilentReporter)
+            .err()
+            .unwrap();
+        assert!(matches!(err, Error::Config(_)), "{err:?}");
+        assert!(err.to_string().contains("positive weight"), "{err}");
+
+        // Large finite weights whose naive sum overflows f64 still validate cleanly.
+        let judges = resolve_judges(&cli, &make_two(1e308, 1e308), None, false, 2, &SilentReporter)
+            .unwrap();
+        assert_eq!(judges.len(), 2);
+        assert_eq!(judges[0].weight, 1e308);
+        assert_eq!(judges[1].weight, 1e308);
     }
 }

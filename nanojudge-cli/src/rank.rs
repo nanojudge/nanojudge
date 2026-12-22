@@ -448,6 +448,22 @@ fn parse_criteria(content: &str) -> Vec<String> {
         .collect()
 }
 
+/// Normalize non-negative finite judge weights into shares summing to 1.0.
+/// Scales by the largest weight first so large finite weights (e.g. `1e308`)
+/// cannot overflow their sum to infinity and tiny subnormal weights keep full
+/// precision. Requires at least one positive finite weight (validated by
+/// `resolve_judges`).
+fn normalize_judge_weights(weights: &[f64]) -> Vec<f64> {
+    let max_weight = weights.iter().copied().fold(0.0_f64, f64::max);
+    assert!(
+        max_weight.is_finite() && max_weight > 0.0,
+        "at least one judge must have a positive finite weight"
+    );
+    let scaled: Vec<f64> = weights.iter().map(|&w| w / max_weight).collect();
+    let total: f64 = scaled.iter().sum();
+    scaled.into_iter().map(|w| w / total).collect()
+}
+
 /// Assign the judgement attempts scheduled before one refit, balancing cumulative usage.
 ///
 /// `cumulative_total` includes these judgements. Each judge's target is
@@ -758,8 +774,8 @@ async fn setup_run(
     }).collect();
 
     // Compute normalized weights for judgement assignment
-    let total_weight: f64 = judges.iter().map(|j| j.weight).sum();
-    let normalized_weights: Vec<f64> = judges.iter().map(|j| j.weight / total_weight).collect();
+    let raw_weights: Vec<f64> = judges.iter().map(|j| j.weight).collect();
+    let normalized_weights = normalize_judge_weights(&raw_weights);
     // Per-judge min_logprob_coverage values
     let judge_min_logprob_coverages: Vec<f64> = judges.iter().map(|j| j.min_logprob_coverage).collect();
     let judge_verdict_temperatures: Vec<f64> = judges.iter().map(|j| j.verdict_temperature).collect();
@@ -819,13 +835,13 @@ async fn setup_run(
             ));
         } else {
             reporter.line(&format!("Judge panel ({} judges):", judges.len()));
-            for j in &judges {
+            for (j, &norm_weight) in judges.iter().zip(&normalized_weights) {
                 reporter.line(&format!(
                     "  {} — {} (concurrency: {}, weight: {:.0}%, verdict temp: {})",
                     j.display_name,
                     j.endpoint,
                     j.concurrency,
-                    j.weight / total_weight * 100.0,
+                    norm_weight * 100.0,
                     j.verdict_temperature,
                 ));
             }
@@ -4270,5 +4286,111 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, Error::Config(_)), "{err:?}");
         assert!(err.to_string().contains("overflows the judgement budget"), "{err}");
+    }
+
+    #[test]
+    fn test_normalize_judge_weights_scales_large_and_tiny_weights() {
+        assert_eq!(normalize_judge_weights(&[1e308, 1e308]), normalize_judge_weights(&[1.0, 1.0]));
+        assert_eq!(
+            normalize_judge_weights(&[f64::MAX, f64::MAX, f64::MAX]),
+            normalize_judge_weights(&[1.0, 1.0, 1.0])
+        );
+        assert_eq!(normalize_judge_weights(&[1e-320, 1e-320]), vec![0.5, 0.5]);
+        assert_eq!(normalize_judge_weights(&[1e308, 0.0]), vec![1.0, 0.0]);
+
+        let large = normalize_judge_weights(&[1e308, 3e307]);
+        let unit = normalize_judge_weights(&[10.0, 3.0]);
+        for (a, b) in large.iter().zip(&unit) {
+            assert!((a - b).abs() < 1e-12, "{large:?} vs {unit:?}");
+        }
+
+        // Every scheduled job must get an assignment when weights overflow naive sum.
+        use rand::SeedableRng;
+        let mut cumulative = vec![0usize; 2];
+        let mut rng = rand::rngs::StdRng::seed_from_u64(42);
+        let assignments = assign_judgements_to_judges(3, &normalize_judge_weights(&[1e308, 1e308]), &mut cumulative, 3, &mut rng);
+        assert_eq!(assignments.len(), 3);
+        assert_eq!(cumulative.iter().sum::<usize>(), 3);
+    }
+
+    #[tokio::test]
+    async fn test_large_judge_weights_do_not_overflow_or_panic_end_to_end() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        struct CaptureReporter(std::sync::Mutex<Vec<String>>);
+        impl Reporter for CaptureReporter {
+            fn line(&self, msg: &str) {
+                self.0.lock().unwrap().push(msg.to_string());
+            }
+            fn raw(&self, text: &str) {
+                self.0.lock().unwrap().push(text.to_string());
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body = r#"{"choices":[{"message":{"content":"Verdict: Option 1"},"finish_reason":"stop"}]}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let resp = resp.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let reporter = Arc::new(CaptureReporter(std::sync::Mutex::new(Vec::new())));
+        let req = RankRequest {
+            items: vec![Item::from("A"), Item::from("B")],
+            criteria: vec!["Best".into()],
+            config: config::NanojudgeConfig {
+                logprobs: Some(false),
+                deliberation_enabled: Some(false),
+                judgements_per_item: Some(3),
+                judgements_per_refit: Some(3),
+                verbose: Some(true),
+                seed: Some(4),
+                retries: Some(0),
+                judge: Some(vec![
+                    config::JudgeConfig {
+                        endpoint: format!("http://127.0.0.1:{port}"),
+                        model: "one".into(),
+                        weight: Some(1e308),
+                        temperature: Some(0.0),
+                        reasoning_effort: Some("none".into()),
+                        ..Default::default()
+                    },
+                    config::JudgeConfig {
+                        endpoint: format!("http://127.0.0.1:{port}"),
+                        model: "two".into(),
+                        weight: Some(1e308),
+                        temperature: Some(0.0),
+                        reasoning_effort: Some("none".into()),
+                        ..Default::default()
+                    },
+                ]),
+                ..Default::default()
+            },
+            skip_probe: true,
+            ..Default::default()
+        };
+
+        let out = run_request(req, Arc::new(AtomicBool::new(false)), reporter.clone())
+            .await
+            .unwrap();
+        server.abort();
+
+        assert_eq!(out.total_judgements, 3);
+        let lines = reporter.0.lock().unwrap();
+        let fifty_pct_lines = lines.iter().filter(|l| l.contains("weight: 50%")).count();
+        assert_eq!(fifty_pct_lines, 2, "expected both judges at 50%, got: {lines:?}");
     }
 }
