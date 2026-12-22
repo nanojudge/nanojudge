@@ -718,6 +718,13 @@ async fn setup_run(
         )));
     }
 
+    if judgements_per_item.checked_mul(texts.len()).is_none() {
+        return Err(Error::Config(format!(
+            "judgements-per-item={} overflows the judgement budget for {} items",
+            judgements_per_item,
+            texts.len(),
+        )));
+    }
     let budget = calculate_budget(texts.len(), judgements_per_item, lineup_size);
     let default_judgements_per_refit =
         judgements_needed_for_every_item_to_appear_once(texts.len(), lineup_size);
@@ -4230,5 +4237,38 @@ mod tests {
                 "deliberation={deliberation}: {msg}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_oversized_judgements_per_item_returns_config_error_without_request() {
+        // Minimum per-item count that overflows `judgements_per_item * 2`.
+        let overflowing = (usize::MAX / 2) + 1;
+        let req = RankRequest {
+            items: vec![Item::from("A"), Item::from("B")],
+            criteria: vec!["Best".into()],
+            config: config::NanojudgeConfig {
+                logprobs: Some(false),
+                deliberation_enabled: Some(false),
+                judgements_per_item: Some(overflowing),
+                seed: Some(4),
+                retries: Some(0),
+                judge: Some(vec![config::JudgeConfig {
+                    endpoint: "http://127.0.0.1:1".into(),
+                    model: "local".into(),
+                    temperature: Some(0.0),
+                    reasoning_effort: Some("none".into()),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+            skip_probe: true,
+            ..Default::default()
+        };
+
+        let err = run_request(req, Arc::new(AtomicBool::new(false)), Arc::new(SilentReporter))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Config(_)), "{err:?}");
+        assert!(err.to_string().contains("overflows the judgement budget"), "{err}");
     }
 }
