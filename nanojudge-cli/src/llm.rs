@@ -226,19 +226,21 @@ pub struct PairJudgementResult {
 
 /// Build the full chat completions URL from a user-provided endpoint.
 ///
-/// If the endpoint has no path (just `scheme://host` or `scheme://host:port`),
-/// assumes OpenAI-style and appends `/v1/chat/completions`. Otherwise appends
-/// `/chat/completions` to whatever path the user provided.
+/// Parses the URL and appends to its path component while preserving any query
+/// parameters: if the endpoint has no path (just `scheme://host` or
+/// `scheme://host:port`), assumes OpenAI-style and sets `/v1/chat/completions`;
+/// otherwise appends `/chat/completions` to the existing path.
 pub(crate) fn build_completions_url(endpoint: &str) -> String {
-    let base = endpoint.trim_end_matches('/');
-    // Find the start of the path: skip past "scheme://host(:port)"
-    let after_scheme = base.find("://").map(|i| i + 3).unwrap_or(0);
-    let has_path = base[after_scheme..].contains('/');
-    if has_path {
-        format!("{base}/chat/completions")
+    let mut url = reqwest::Url::parse(endpoint)
+        .expect("endpoint URL validated during config resolution");
+    let trimmed = url.path().trim_end_matches('/');
+    let new_path = if trimmed.is_empty() {
+        "/v1/chat/completions".to_string()
     } else {
-        format!("{base}/v1/chat/completions")
-    }
+        format!("{trimmed}/chat/completions")
+    };
+    url.set_path(&new_path);
+    url.to_string()
 }
 
 /// Apply normal jitter to temperature: N(1.0, jitter_std) clamped to [0.8, 1.2].
@@ -800,6 +802,88 @@ mod tests {
             build_completions_url("https://api.deepinfra.com/v1/openai"),
             "https://api.deepinfra.com/v1/openai/chat/completions"
         );
+    }
+
+    #[test]
+    fn test_build_url_preserves_query_on_host_and_path() {
+        assert_eq!(
+            build_completions_url("http://127.0.0.1:8080?api-version=2025"),
+            "http://127.0.0.1:8080/v1/chat/completions?api-version=2025"
+        );
+        assert_eq!(
+            build_completions_url("http://127.0.0.1:8080/?api-version=2025"),
+            "http://127.0.0.1:8080/v1/chat/completions?api-version=2025"
+        );
+        assert_eq!(
+            build_completions_url("http://127.0.0.1:8080/api?api-version=2025"),
+            "http://127.0.0.1:8080/api/chat/completions?api-version=2025"
+        );
+        assert_eq!(
+            build_completions_url("https://example.com/openai/deployments/gpt/?api-version=2025&foo=bar"),
+            "https://example.com/openai/deployments/gpt/chat/completions?api-version=2025&foo=bar"
+        );
+        assert_eq!(
+            build_completions_url("http://127.0.0.1:8080/my%20api?api-version=2025"),
+            "http://127.0.0.1:8080/my%20api/chat/completions?api-version=2025"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_request_target_preserves_endpoint_query_over_wire() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        for (suffix, expected_target) in [
+            ("?api-version=2025", "/v1/chat/completions?api-version=2025"),
+            ("/api?api-version=2025", "/api/chat/completions?api-version=2025"),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let body = r#"{"choices":[{"message":{"content":"Verdict: Option 1"},"finish_reason":"stop"}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req_line = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                let _ = stream.write_all(resp.as_bytes()).await;
+                req_line
+            });
+
+            let client = Client::new();
+            let config = LlmConfig {
+                endpoint: format!("http://127.0.0.1:{port}{suffix}"),
+                model: "local".to_string(),
+                api_key: None,
+                temperature: 0.0,
+                presence_penalty: None,
+                top_p: None,
+                logprobs: false,
+                max_tokens: 16,
+                reasoning_effort: Some("none".to_string()),
+                chat_template_kwargs: None,
+                provider: None,
+                request_timeout: None,
+            };
+            let (parsed, _) = send_pair_judgement_request(&client, &config, "prompt", 0.95)
+                .await
+                .unwrap();
+            assert_eq!(parsed.category_probs, Some([1.0, 0.0]));
+            let req_line = server.await.unwrap();
+            assert_eq!(
+                req_line,
+                format!("POST {expected_target} HTTP/1.1"),
+                "suffix={suffix}"
+            );
+        }
     }
 
     #[tokio::test]

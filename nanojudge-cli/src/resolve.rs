@@ -309,11 +309,17 @@ pub fn resolve_judges(
             jc.model.clone()
         };
 
-        // OpenRouter can serve each request from a different provider, so an
-        // unpinned judge's probe may describe a provider its run never uses.
         let endpoint_url = reqwest::Url::parse(&jc.endpoint).map_err(|e| {
             Error::Config(format!("Judge {}: invalid endpoint \"{}\": {}", jc.model, jc.endpoint, e))
         })?;
+        if !matches!(endpoint_url.scheme(), "http" | "https") {
+            return Err(Error::Config(format!(
+                "Judge {}: invalid endpoint \"{}\": expected an http:// or https:// URL",
+                jc.model, jc.endpoint
+            )));
+        }
+        // OpenRouter can serve each request from a different provider, so an
+        // unpinned judge's probe may describe a provider its run never uses.
         if endpoint_url.host_str() == Some("openrouter.ai") && jc.provider.is_none() {
             return Err(Error::Config(format!(
                 "Judge {}: OpenRouter judges must pin a provider with `provider`, e.g. \
@@ -1185,6 +1191,22 @@ mod tests {
             .unwrap();
         assert!(matches!(err, Error::Config(_)), "{err:?}");
         assert!(err.to_string().contains("endpoint cannot be empty"), "{err}");
+
+        let non_http_endpoint = NanojudgeConfig {
+            judge: Some(vec![JudgeConfig {
+                endpoint: "mailto:user@example.com".into(),
+                model: "m".into(),
+                temperature: Some(0.0),
+                reasoning_effort: Some("none".into()),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let err = resolve_judges(&cli, &non_http_endpoint, None, false, 2, &SilentReporter)
+            .err()
+            .unwrap();
+        assert!(matches!(err, Error::Config(_)), "{err:?}");
+        assert!(err.to_string().contains("http:// or https://"), "{err}");
     }
 
     #[test]
