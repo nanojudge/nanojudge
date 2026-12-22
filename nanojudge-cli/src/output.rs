@@ -4,6 +4,7 @@ use crate::report::Reporter;
 use nanojudge_core::{JudgeAnalytics, RankedItem, ScoringResult};
 use serde::Serialize;
 use std::collections::HashMap;
+use std::fmt::Write as _;
 
 /// Structured result of `rank` or `score`, ready for programmatic inspection
 /// or rendering via [`print`], [`print_table`], [`print_json`], or [`to_json`].
@@ -101,13 +102,44 @@ pub fn print(out: &RankingOutput, format: OutputFormat) {
     }
 }
 
-/// Print results as a formatted terminal table.
-pub fn print_table(out: &RankingOutput) {
+/// Format a confidence level in `(0, 1)` as a percentage string without
+/// rounding away significant fractional digits (so `0.95` → `"95%"`,
+/// `0.57` → `"57%"`, `0.999` → `"99.9%"`, `0.9999` → `"99.99%"`, never
+/// `"100%"`).
+///
+/// Shifts the decimal point of Rust's shortest round-trip decimal string right
+/// by two places instead of multiplying by `100.0`, avoiding IEEE 754 drift
+/// such as `0.57 * 100.0 == 56.99999999999999`.
+fn format_confidence_percent(confidence_level: f64) -> String {
+    let s = confidence_level.to_string();
+    let Some((int_part, frac_part)) = s.split_once('.') else {
+        return format!("{}%", confidence_level * 100.0);
+    };
+    let (digits, frac) = match frac_part.len() {
+        0 => (format!("{int_part}00"), ""),
+        1 => (format!("{int_part}{frac_part}0"), ""),
+        _ => (format!("{int_part}{}", &frac_part[..2]), &frac_part[2..]),
+    };
+    let trimmed_int = digits.trim_start_matches('0');
+    let whole = if trimmed_int.is_empty() { "0" } else { trimmed_int };
+    let frac = frac.trim_end_matches('0');
+    if frac.is_empty() {
+        format!("{whole}%")
+    } else {
+        format!("{whole}.{frac}%")
+    }
+}
+
+/// Format the ranking table (header, separator, and item rows).
+fn format_ranking_table(out: &RankingOutput) -> String {
     let rankings = &out.scoring.rankings;
     let names = &out.item_names;
     let edge_counts = &out.edge_counts;
-    let judge_analytics = &out.scoring.judge_analytics;
-    let ci_label = format!("{:.0}% CI", out.confidence_level * 100.0);
+    let ci_label = format!("{} CI", format_confidence_percent(out.confidence_level));
+    let ci_low_header = format!("{ci_label} Low");
+    let ci_high_header = format!("{ci_label} High");
+    let low_width = ci_low_header.len().max(10);
+    let high_width = ci_high_header.len().max(11);
 
     // Find the widest item name for padding
     let name_width = rankings
@@ -117,32 +149,49 @@ pub fn print_table(out: &RankingOutput) {
         .unwrap_or(4)
         .max(4); // at least "Item"
 
+    let mut table = String::new();
     // Header
-    println!(
-        " # | {:<name_width$} |   Score | {:>10} | {:>11} | Edges",
-        "Item",
-        format!("{} Low", ci_label),
-        format!("{} High", ci_label),
-    );
-    println!(
-        "---|-{}-|---------|------------|-------------|------",
-        "-".repeat(name_width)
-    );
+    writeln!(
+        table,
+        " # | {:<name_width$} |   Score | {:>low_width$} | {:>high_width$} | Edges",
+        "Item", ci_low_header, ci_high_header,
+    )
+    .unwrap();
+    writeln!(
+        table,
+        "---|-{}-|---------|-{}-|-{}-|------",
+        "-".repeat(name_width),
+        "-".repeat(low_width),
+        "-".repeat(high_width),
+    )
+    .unwrap();
 
     // Rows
     for (i, r) in rankings.iter().enumerate() {
         let name = &names[r.item as usize];
         let edges = edge_counts[r.item as usize];
-        println!(
-            "{:>2} | {:<name_width$} | {:>7.4} | {:>10.2} | {:>11.2} | {:>5}",
+        writeln!(
+            table,
+            "{:>2} | {:<name_width$} | {:>7.4} | {:>low_width$.2} | {:>high_width$.2} | {:>5}",
             i + 1,
             name,
             r.score,
             r.lower_bound,
             r.upper_bound,
             edges,
-        );
+        )
+        .unwrap();
     }
+
+    table
+}
+
+/// Print results as a formatted terminal table.
+pub fn print_table(out: &RankingOutput) {
+    let rankings = &out.scoring.rankings;
+    let judge_analytics = &out.scoring.judge_analytics;
+
+    print!("{}", format_ranking_table(out));
 
     println!(
         "\n{} items ranked ({})",
@@ -542,5 +591,50 @@ mod tests {
         assert_eq!(format_count(999), "999");
         assert_eq!(format_count(1000), "1,000");
         assert_eq!(format_count(1234567), "1,234,567");
+    }
+
+    #[test]
+    fn test_format_confidence_percent() {
+        assert_eq!(format_confidence_percent(0.95), "95%");
+        assert_eq!(format_confidence_percent(0.9), "90%");
+        assert_eq!(format_confidence_percent(0.5), "50%");
+        assert_eq!(format_confidence_percent(0.57), "57%");
+        assert_eq!(format_confidence_percent(0.29), "29%");
+        assert_eq!(format_confidence_percent(0.99), "99%");
+        assert_eq!(format_confidence_percent(0.995), "99.5%");
+        assert_eq!(format_confidence_percent(0.999), "99.9%");
+        assert_eq!(format_confidence_percent(0.9999), "99.99%");
+        assert_eq!(format_confidence_percent(0.999999), "99.9999%");
+        assert_eq!(format_confidence_percent(0.05), "5%");
+        assert_eq!(format_confidence_percent(0.005), "0.5%");
+        assert_eq!(format_confidence_percent(0.0001), "0.01%");
+        assert_eq!(format_confidence_percent(0.6827), "68.27%");
+    }
+
+    #[test]
+    fn test_format_ranking_table_ci_headers_and_alignment() {
+        // Default 95% stays clean and compact.
+        let out_95 = sample_output(30, None);
+        let t95 = format_ranking_table(&out_95);
+        let lines_95: Vec<&str> = t95.lines().collect();
+        assert_eq!(lines_95[0], " # | Item   |   Score | 95% CI Low | 95% CI High | Edges");
+        assert_eq!(lines_95[1], "---|--------|---------|------------|-------------|------");
+        // All pipe columns align across header, separator, and rows.
+        let pipes = |s: &str| s.match_indices('|').map(|(i, _)| i).collect::<Vec<_>>();
+        for line in &lines_95[1..] {
+            assert_eq!(pipes(line), pipes(lines_95[0]), "misaligned 95% line: {line}");
+        }
+
+        // 0.999 displays as 99.9% (never 100%) and widens columns to stay aligned.
+        let mut out_999 = sample_output(30, None);
+        out_999.confidence_level = 0.999;
+        let t999 = format_ranking_table(&out_999);
+        let lines_999: Vec<&str> = t999.lines().collect();
+        assert_eq!(lines_999[0], " # | Item   |   Score | 99.9% CI Low | 99.9% CI High | Edges");
+        assert_eq!(lines_999[1], "---|--------|---------|--------------|---------------|------");
+        assert!(!t999.contains("100%"));
+        for line in &lines_999[1..] {
+            assert_eq!(pipes(line), pipes(lines_999[0]), "misaligned 99.9% line: {line}");
+        }
     }
 }
