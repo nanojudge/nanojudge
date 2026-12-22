@@ -114,4 +114,13 @@ mod tests {
         let order = names(&[0, 1, 2]);
         assert!((top_k_displacement(&order, &order, 100) - 0.0).abs() < 1e-12);
     }
+
+    #[test]
+    fn displacement_full_ranking_includes_last_position() {
+        let true_order = vec!["A".to_string(), "B".to_string(), "C".to_string()];
+        let output_order = vec!["A".to_string(), "C".to_string(), "B".to_string()];
+        // A: |0-0|=0, B: |1-2|=1, C: |2-1|=1 → top-2 mean is 1/2, full top-3 mean is 2/3.
+        assert!((top_k_displacement(&true_order, &output_order, 2) - 0.5).abs() < 1e-12);
+        assert!((top_k_displacement(&true_order, &output_order, 3) - (2.0 / 3.0)).abs() < 1e-12);
+    }
 }

@@ -260,7 +260,7 @@ async fn main() {
     let nanojudge_bin = find_nanojudge_binary(args.bin);
 
     let master_seed = args.seed.unwrap_or_else(rand::random::<u64>);
-    let top_k = args.report_top_k.min(args.items - 1).max(1);
+    let top_k = resolve_report_top_k(args.report_top_k, args.items);
 
     // Default concurrency: half the logical cores, or 1 if the count is
     // unavailable. At least 1 either way.
@@ -553,6 +553,24 @@ fn fmin(v: &[f64]) -> f64 {
     v.iter().fold(f64::INFINITY, |a, &b| a.min(b))
 }
 
+fn resolve_report_top_k(report_top_k: usize, items: usize) -> usize {
+    report_top_k.clamp(1, items)
+}
+
 fn fmax(v: &[f64]) -> f64 {
     v.iter().fold(f64::NEG_INFINITY, |a, &b| a.max(b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_report_top_k_allows_full_item_count() {
+        assert_eq!(resolve_report_top_k(0, 3), 1);
+        assert_eq!(resolve_report_top_k(1, 3), 1);
+        assert_eq!(resolve_report_top_k(2, 3), 2);
+        assert_eq!(resolve_report_top_k(3, 3), 3);
+        assert_eq!(resolve_report_top_k(5, 3), 3);
+    }
 }
