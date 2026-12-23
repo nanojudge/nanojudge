@@ -139,7 +139,7 @@ pub struct ConfigArgs {
     #[arg(long)]
     pub stop_confidence: Option<f64>,
 
-    /// Max retries per judgement on HTTP errors. Default: 3. Set to 0 to disable.
+    /// Max retries per judgement on transient HTTP or blank-response errors. Default: 3. Set to 0 to disable.
     #[arg(long)]
     pub retries: Option<usize>,
 

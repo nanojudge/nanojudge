@@ -272,7 +272,7 @@ const DEFAULT_CONFIG_TEMPLATE: &str = "\
 # Omit or comment out to disable.
 # save_failed_judgements = \".\"
 
-# Max retries per judgement on HTTP errors. 0 = no retries. Default: 3.
+# Max retries per judgement on transient HTTP or blank-response errors. 0 = no retries. Default: 3.
 # retries = 3
 
 # RNG seed for reproducible runs. Omit for OS entropy.

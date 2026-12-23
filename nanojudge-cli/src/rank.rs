@@ -4393,4 +4393,152 @@ mod tests {
         let fifty_pct_lines = lines.iter().filter(|l| l.contains("weight: 50%")).count();
         assert_eq!(fifty_pct_lines, 2, "expected both judges at 50%, got: {lines:?}");
     }
+
+    #[tokio::test]
+    async fn test_logprobs_run_survives_max_tokens_empty_and_retries_blank_reply() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        struct CaptureReporter(std::sync::Mutex<Vec<String>>);
+        impl Reporter for CaptureReporter {
+            fn line(&self, msg: &str) {
+                self.0.lock().unwrap().push(msg.to_string());
+            }
+            fn raw(&self, text: &str) {
+                self.0.lock().unwrap().push(text.to_string());
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let failures_path = dir.path().join("failures.jsonl");
+
+        let req_num = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let req_srv = req_num.clone();
+        let server = tokio::spawn(async move {
+            let max_tokens_empty = serde_json::json!({
+                "choices": [{
+                    "message": {"content": null, "reasoning": "ran out of tokens"},
+                    "finish_reason": "length"
+                }],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 20}
+            })
+            .to_string();
+            let content_filtered = serde_json::json!({
+                "choices": [{
+                    "message": {"content": "Verdict: Option 1"},
+                    "finish_reason": "content_filter"
+                }],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+            })
+            .to_string();
+            let transient_blank = serde_json::json!({
+                "choices": [{
+                    "message": {"content": ""},
+                    "finish_reason": "stop"
+                }]
+            })
+            .to_string();
+            let valid_logprobs = serde_json::json!({
+                "choices": [{
+                    "message": {"content": "Verdict: Option 1"},
+                    "finish_reason": "stop",
+                    "logprobs": {
+                        "content": [
+                            {"token": "Verdict: Option "},
+                            {
+                                "token": "1",
+                                "top_logprobs": [
+                                    {"token": "1", "logprob": (0.8_f64).ln()},
+                                    {"token": "2", "logprob": (0.2_f64).ln()}
+                                ]
+                            }
+                        ]
+                    }
+                }],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 3}
+            })
+            .to_string();
+
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let n = req_srv.fetch_add(1, Ordering::SeqCst);
+                let body = match n {
+                    0 => max_tokens_empty.clone(),
+                    1 => content_filtered.clone(),
+                    2 => transient_blank.clone(),
+                    _ => valid_logprobs.clone(),
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let reporter = Arc::new(CaptureReporter(std::sync::Mutex::new(Vec::new())));
+        let req = RankRequest {
+            items: vec![Item::from("A"), Item::from("B")],
+            criteria: vec!["Best".into()],
+            config: config::NanojudgeConfig {
+                logprobs: Some(true),
+                deliberation_enabled: Some(true),
+                judgements_per_item: Some(3),
+                judgements_per_refit: Some(3),
+                retries: Some(1),
+                seed: Some(4),
+                save_failed_judgements: Some(failures_path.clone()),
+                judge: Some(vec![config::JudgeConfig {
+                    endpoint: format!("http://127.0.0.1:{port}"),
+                    model: "local".into(),
+                    temperature: Some(0.0),
+                    reasoning_effort: Some("none".into()),
+                    concurrency: Some(1),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+            skip_probe: true,
+            ..Default::default()
+        };
+
+        let out = run_request(req, Arc::new(AtomicBool::new(false)), reporter.clone())
+            .await
+            .unwrap();
+        server.abort();
+
+        // Judgement 1 hit max_tokens with empty content -> logged as failure (not Fatal).
+        // Judgement 2 hit content_filter with partial text and no logprobs -> logged as failure
+        // (not retried, not Fatal, not parsed, tokens counted).
+        // Judgement 3 got a blank stop reply -> retried once -> succeeded!
+        assert_eq!(req_num.load(Ordering::SeqCst), 4);
+        assert_eq!(out.total_judgements, 1);
+
+        // Tokens from max_tokens (10+20), content_filter (10+5), and valid (10+3) are all counted.
+        let totals: (u64, u64) = out.judge_tokens.values().copied().fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+        assert_eq!(totals, (30, 28));
+
+        let fail_lines: Vec<serde_json::Value> = std::fs::read_to_string(&failures_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(fail_lines.len(), 2);
+        assert_eq!(fail_lines[0]["hit_max_tokens"], true);
+        assert_eq!(fail_lines[0]["reasoning"], "ran out of tokens");
+        assert_eq!(fail_lines[1]["hit_max_tokens"], false);
+        assert_eq!(fail_lines[1]["response"], "Verdict: Option 1");
+
+        let lines = reporter.0.lock().unwrap();
+        assert!(lines.iter().any(|l| l.contains("hit max_tokens on 1/3")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("Unparseable responses: 2")), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.contains("HTTP failures:")), "{lines:?}");
+    }
 }

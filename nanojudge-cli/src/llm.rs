@@ -305,14 +305,33 @@ pub struct LlmReply {
     pub usage: Option<Usage>,
     /// True if the response was truncated due to hitting max_tokens.
     pub hit_max_tokens: bool,
+    /// True if the provider ended the response with finish_reason == "content_filter".
+    pub content_filtered: bool,
 }
 
 /// Send one chat request to the LLM and return the reply plus the token
-/// logprobs (empty in text mode). Returns Err only on HTTP/network failures.
-/// Bails (fatal) if logprobs were requested but none came back, if the reply
-/// has both `reasoning` and `reasoning_content`, or if its token counts are
-/// inconsistent (see `check_token_counts`): these are endpoint problems rather
-/// than per-judgement failures.
+/// logprobs (empty in text mode, on `content_filter`, or when no visible
+/// content was emitted).
+///
+/// Classifies bad replies by cause:
+/// - `finish_reason == "error"` is a transient provider failure (`LlmError::Retryable`),
+///   whether or not partial text came back — never parsed as a verdict and never
+///   misreported as missing logprobs.
+/// - `finish_reason == "content_filter"` returns `Ok` with `content_filtered = true`
+///   and empty logprobs (whether or not partial text came back) so callers never
+///   parse a verdict, never blame logprobs, and still record the failure with its
+///   text and token usage instead of retrying or counting an HTTP error.
+/// - Completely blank replies (no visible content and no reasoning) with
+///   `finish_reason` other than `"length"` or `"content_filter"` are retried
+///   (`LlmError::Retryable`).
+/// - Empty visible content with either `finish_reason == "length"` or non-empty
+///   reasoning (e.g. a reasoning model that spent all tokens thinking or put
+///   its answer in the reasoning field) returns `Ok` with empty logprobs so
+///   callers record an unparseable judgement with its reasoning and token usage
+///   instead of retrying or blaming logprobs.
+/// - Non-empty visible content when logprobs were requested but missing/empty,
+///   both `reasoning` and `reasoning_content` set, or inconsistent token counts
+///   return `LlmError::Fatal` (endpoint protocol violations).
 async fn send_chat_raw(
     client: &Client,
     config: &LlmConfig,
@@ -373,6 +392,14 @@ async fn send_chat_raw(
         .next()
         .ok_or(LlmError::Retryable("No choices in LLM response".into()))?;
 
+    // A mid-stream provider error invalidates the reply even if partial text
+    // came back (and must not be misread as missing logprobs).
+    if choice.finish_reason.as_deref() == Some("error") {
+        return Err(LlmError::Retryable(
+            "LLM response ended with finish_reason: error".into(),
+        ));
+    }
+
     let message = choice.message;
     let reasoning = pick_reasoning(message.reasoning, message.reasoning_content)
         .map_err(|e| LlmError::Fatal(format!("{}: {e}", config.model)))?;
@@ -381,8 +408,29 @@ async fn send_chat_raw(
             .map_err(|e| LlmError::Fatal(format!("{}: {e}", config.model)))?;
     }
     let hit_max_tokens = choice.finish_reason.as_deref() == Some("length");
+    let content_filtered = choice.finish_reason.as_deref() == Some("content_filter");
+    let has_content = message.content.as_deref().is_some_and(|s| !s.is_empty());
+    let has_reasoning = reasoning.as_deref().is_some_and(|s| !s.is_empty());
 
-    let logprobs = if config.logprobs {
+    // A completely blank reply (no visible content, no reasoning, and not cut
+    // off by max_tokens or content_filter) is a blank provider response, not a
+    // missing-logprobs protocol violation and not something to silently accept
+    // as a parse miss. Reasoning-only and content-filtered replies fall through
+    // as unparseable so their text/reasoning and token usage are preserved
+    // without paying for repeated retries.
+    if !has_content && !has_reasoning && !hit_max_tokens && !content_filtered {
+        let reason = choice.finish_reason.as_deref().unwrap_or("none");
+        return Err(LlmError::Retryable(format!(
+            "Empty response from LLM (finish_reason: {reason})"
+        )));
+    }
+
+    // Only expect token logprobs when visible content was actually emitted and
+    // not blocked by content_filter: if no visible content was produced (e.g.
+    // reasoning-only or max_tokens exhausted during thinking) or the reply was
+    // content-filtered mid-stream, there are no trustworthy content logprobs to
+    // parse as a verdict.
+    let logprobs = if config.logprobs && has_content && !content_filtered {
         let lp = choice.logprobs.and_then(|lp| lp.content).unwrap_or_default();
         if lp.is_empty() {
             return Err(LlmError::Fatal(format!(
@@ -400,13 +448,15 @@ async fn send_chat_raw(
         reasoning,
         usage: data.usage,
         hit_max_tokens,
+        content_filtered,
     };
     Ok((reply, logprobs))
 }
 
 /// Send one HTTP request to the LLM and parse the pairwise verdict.
-/// Returns Ok on any successful HTTP response (even if verdict is unparseable).
-/// Returns Err only on HTTP/network failures.
+/// Returns Ok when the model produced a reply (even if the verdict is unparseable
+/// or `finish_reason == "content_filter"`).
+/// Returns Err on HTTP/network, blank-response, or endpoint-protocol failures.
 pub async fn send_pair_judgement_request(
     client: &Client,
     config: &LlmConfig,
@@ -415,7 +465,9 @@ pub async fn send_pair_judgement_request(
 ) -> Result<(ParseResult, LlmReply), LlmError> {
     let (reply, logprobs) = send_chat_raw(client, config, prompt).await?;
 
-    let parse_result = if config.logprobs {
+    let parse_result = if reply.content_filtered {
+        ParseResult { category_probs: None, logprob_coverage: None }
+    } else if config.logprobs {
         parse_response(&logprobs, min_logprob_coverage)
     } else {
         match &reply.content {
@@ -439,11 +491,11 @@ fn retry_backoff(attempt: usize) -> Duration {
     Duration::from_secs(secs)
 }
 
-/// Send a built pair prompt to the LLM, with retries on HTTP errors.
+/// Send a built pair prompt to the LLM, with retries on transient errors.
 /// `item1_name` and `item2_name` only label retry messages.
 ///
 /// Retries up to `max_retries` times with exponential backoff (1s, 4s, 16s, capped at 32s).
-/// Only HTTP/network errors trigger retries — unparseable verdicts do not.
+/// Retries transient HTTP/network and blank-response errors — unparseable verdicts do not retry.
 #[allow(clippy::too_many_arguments)]
 pub async fn judge_pair(
     client: &Client,
@@ -500,8 +552,8 @@ pub async fn judge_pair(
 /// Result of a single lineup judgement call.
 pub struct LineupJudgementResult {
     /// The judge's ranking and place probabilities, indexing into the lineup's
-    /// presentation order (slot A first). None if the response was unparseable
-    /// or truncated (`hit_max_tokens`).
+    /// presentation order (slot A first). None if the response was unparseable,
+    /// truncated (`hit_max_tokens`), or content-filtered.
     pub verdict: Option<LineupVerdict>,
     /// Minimum unplaced-option probability mass across the checked places
     /// (`0..lineup_size - 1`). Some in logprobs mode when parsing succeeds;
@@ -517,9 +569,10 @@ pub struct LineupJudgementResult {
 }
 
 /// Send one HTTP request for a lineup judgement and parse the response into a
-/// verdict over the lineup's options. Returns Err only on HTTP/network
-/// failures; an unparseable or truncated (`finish_reason == "length"`) ranking
-/// yields `Ok` with `verdict = None`.
+/// verdict over the lineup's options. Returns Err only on HTTP/network,
+/// blank-response, or endpoint-protocol failures; an unparseable, truncated
+/// (`finish_reason == "length"`), or content-filtered ranking yields `Ok` with
+/// `verdict = None`.
 async fn send_lineup_judgement_request(
     client: &Client,
     config: &LlmConfig,
@@ -529,10 +582,11 @@ async fn send_lineup_judgement_request(
 ) -> Result<(Option<LineupVerdict>, Option<f64>, LlmReply), LlmError> {
     let (reply, logprobs) = send_chat_raw(client, config, prompt).await?;
 
-    // A truncated response (`finish_reason == "length"`) cannot be trusted to
-    // hold a finished final ranking (e.g. an ordinal walkthrough cut off before
-    // the ranking block), so treat it as a parse failure.
-    let (verdict, logprob_coverage) = if reply.hit_max_tokens {
+    // A truncated (`finish_reason == "length"`) or content-filtered response
+    // cannot be trusted to hold a finished final ranking (e.g. an ordinal
+    // walkthrough cut off before the ranking block), so treat it as a parse
+    // failure.
+    let (verdict, logprob_coverage) = if reply.hit_max_tokens || reply.content_filtered {
         (None, None)
     } else if config.logprobs {
         match parse_lineup(&logprobs, lineup_size, min_logprob_coverage) {
@@ -551,8 +605,8 @@ async fn send_lineup_judgement_request(
 }
 
 /// Send a built lineup prompt of `lineup_size` options to the LLM, with
-/// retries on HTTP errors. Mirrors `judge_pair`: retries only HTTP/network
-/// errors, never an unparseable ranking.
+/// retries on transient errors. Mirrors `judge_pair`: retries transient
+/// HTTP/network and blank-response errors, never an unparseable ranking.
 #[allow(clippy::too_many_arguments)]
 pub async fn judge_lineup(
     client: &Client,
@@ -952,5 +1006,205 @@ mod tests {
         );
         assert!(coverage.is_none());
         assert!(!reply.hit_max_tokens);
+        assert!(!reply.content_filtered);
+
+        // Complete ranking cut off by content_filter must yield verdict = None.
+        let (verdict, coverage, reply) = run_one(complete, "content_filter").await;
+        assert!(verdict.is_none());
+        assert!(coverage.is_none());
+        assert!(!reply.hit_max_tokens);
+        assert!(reply.content_filtered);
+    }
+
+    #[tokio::test]
+    async fn test_empty_and_missing_logprobs_replies_classified_distinctly() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn run_one(body: serde_json::Value, logprobs: bool) -> Result<(ParseResult, LlmReply), LlmError> {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let body_str = body.to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body_str.len(),
+                body_str
+            );
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+
+            let client = Client::new();
+            let config = LlmConfig {
+                endpoint: format!("http://127.0.0.1:{port}"),
+                model: "mock".to_string(),
+                api_key: None,
+                temperature: 0.0,
+                presence_penalty: None,
+                top_p: None,
+                logprobs,
+                max_tokens: 16,
+                reasoning_effort: Some("none".to_string()),
+                chat_template_kwargs: None,
+                provider: None,
+                request_timeout: None,
+            };
+            let result = send_pair_judgement_request(&client, &config, "prompt", 0.95).await;
+            server.await.unwrap();
+            result
+        }
+
+        // 1. Visible text returned without logprobs is still a Fatal protocol error.
+        for finish_reason in ["stop", "length"] {
+            let err = run_one(
+                serde_json::json!({
+                    "choices": [{"message": {"content": "Verdict: Option 1"}, "finish_reason": finish_reason}]
+                }),
+                true,
+            )
+            .await
+            .err()
+            .expect("missing logprobs on non-empty content must fail");
+            assert!(
+                matches!(err, LlmError::Fatal(ref s) if s.contains("returned no logprobs")),
+                "finish_reason={finish_reason}: {err:?}"
+            );
+        }
+
+        // 2. finish_reason "error" is Retryable whether empty or carrying partial text,
+        //    and blank non-length/non-filtered replies are Retryable — in both modes.
+        for logprobs in [true, false] {
+            for content in [serde_json::json!(""), serde_json::Value::Null, serde_json::json!("Verdict: Option 1")] {
+                let err = run_one(
+                    serde_json::json!({
+                        "choices": [{"message": {"content": content}, "finish_reason": "error"}]
+                    }),
+                    logprobs,
+                )
+                .await
+                .err()
+                .expect("finish_reason error must fail");
+                assert!(
+                    matches!(err, LlmError::Retryable(ref s) if s.contains("finish_reason: error")),
+                    "logprobs={logprobs}, content={content}: {err:?}"
+                );
+            }
+
+            for (content, finish_reason) in [
+                (serde_json::json!(""), serde_json::json!("stop")),
+                (serde_json::Value::Null, serde_json::Value::Null),
+            ] {
+                let err = run_one(
+                    serde_json::json!({
+                        "choices": [{"message": {"content": content}, "finish_reason": finish_reason}]
+                    }),
+                    logprobs,
+                )
+                .await
+                .err()
+                .expect("blank non-length reply must be an error");
+                assert!(
+                    matches!(err, LlmError::Retryable(ref s) if s.contains("Empty response from LLM")),
+                    "logprobs={logprobs}, finish_reason={finish_reason}: {err:?}"
+                );
+            }
+
+            // finish_reason "content_filter" returns Ok with no verdict (so text and usage
+            // are preserved in failed-judgements, not retried, not Fatal, and never parsed
+            // even if partial content or logprobs contain a verdict).
+            for content in [serde_json::json!(""), serde_json::Value::Null, serde_json::json!("Verdict: Option 1")] {
+                let (parsed, reply) = run_one(
+                    serde_json::json!({
+                        "choices": [{
+                            "message": {"content": content},
+                            "finish_reason": "content_filter",
+                            "logprobs": {
+                                "content": [
+                                    {"token": "Verdict: Option "},
+                                    {"token": "1", "top_logprobs": [{"token": "1", "logprob": 0.0}]}
+                                ]
+                            }
+                        }],
+                        "usage": {"prompt_tokens": 12, "completion_tokens": 4}
+                    }),
+                    logprobs,
+                )
+                .await
+                .expect("finish_reason content_filter must return unparseable Ok, not an error");
+                assert!(parsed.category_probs.is_none(), "logprobs={logprobs}, content={content}");
+                assert!(parsed.logprob_coverage.is_none());
+                assert!(reply.content_filtered);
+                assert!(!reply.hit_max_tokens);
+                assert_eq!(reply.content.as_deref(), content.as_str());
+                let usage = reply.usage.expect("usage preserved on content_filter");
+                assert_eq!((usage.prompt_tokens, usage.completion_tokens), (12, 4));
+            }
+        }
+
+        // 3. Empty content with finish_reason == "length" (e.g. reasoning exhausted max_tokens)
+        //    is an unparseable max_tokens hit, not a Fatal logprobs error.
+        for content in [serde_json::json!(""), serde_json::Value::Null] {
+            let (parsed, reply) = run_one(
+                serde_json::json!({
+                    "choices": [{
+                        "message": {"content": content, "reasoning": "still thinking..."},
+                        "finish_reason": "length"
+                    }]
+                }),
+                true,
+            )
+            .await
+            .expect("max_tokens exhaustion with empty content must not be Fatal");
+            assert!(parsed.category_probs.is_none());
+            assert!(parsed.logprob_coverage.is_none());
+            assert!(reply.hit_max_tokens);
+            assert_eq!(reply.reasoning.as_deref(), Some("still thinking..."));
+        }
+
+        // 3b. Empty content with finish_reason == "length" must not parse stray logprobs tokens.
+        let (parsed, reply) = run_one(
+            serde_json::json!({
+                "choices": [{
+                    "message": {"content": null, "reasoning": "Verdict: Option 1"},
+                    "finish_reason": "length",
+                    "logprobs": {
+                        "content": [
+                            {"token": "Verdict: Option "},
+                            {"token": "1", "top_logprobs": [{"token": "1", "logprob": 0.0}]}
+                        ]
+                    }
+                }]
+            }),
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(parsed.category_probs.is_none());
+        assert!(reply.hit_max_tokens);
+
+        // 4. Reasoning-only reply that ended normally (finish_reason == "stop") is an
+        //    unparseable reply (saved with reasoning, not retried, not Fatal) in both modes.
+        for logprobs in [true, false] {
+            for content in [serde_json::json!(""), serde_json::Value::Null] {
+                let (parsed, reply) = run_one(
+                    serde_json::json!({
+                        "choices": [{
+                            "message": {"content": content, "reasoning": "Verdict: Option 1"},
+                            "finish_reason": "stop"
+                        }]
+                    }),
+                    logprobs,
+                )
+                .await
+                .expect("reasoning-only reply must be unparseable, not an error");
+                assert!(parsed.category_probs.is_none());
+                assert!(parsed.logprob_coverage.is_none());
+                assert!(!reply.hit_max_tokens);
+                assert_eq!(reply.reasoning.as_deref(), Some("Verdict: Option 1"));
+            }
+        }
     }
 }
