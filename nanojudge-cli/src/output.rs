@@ -138,31 +138,58 @@ fn format_ranking_table(out: &RankingOutput) -> String {
     let ci_label = format!("{} CI", format_confidence_percent(out.confidence_level));
     let ci_low_header = format!("{ci_label} Low");
     let ci_high_header = format!("{ci_label} High");
-    let low_width = ci_low_header.len().max(10);
-    let high_width = ci_high_header.len().max(11);
 
-    // Find the widest item name for padding
+    let rank_width = rankings.len().to_string().len().max(2);
     let name_width = rankings
         .iter()
         .map(|r| names[r.item as usize].chars().count())
         .max()
         .unwrap_or(4)
         .max(4); // at least "Item"
+    let score_width = rankings
+        .iter()
+        .map(|r| format!("{:.4}", r.score).len())
+        .max()
+        .unwrap_or(0)
+        .max(7); // at least "  Score"
+    let low_width = rankings
+        .iter()
+        .map(|r| format!("{:.2}", r.lower_bound).len())
+        .max()
+        .unwrap_or(0)
+        .max(ci_low_header.len())
+        .max(10);
+    let high_width = rankings
+        .iter()
+        .map(|r| format!("{:.2}", r.upper_bound).len())
+        .max()
+        .unwrap_or(0)
+        .max(ci_high_header.len())
+        .max(11);
+    let edges_width = rankings
+        .iter()
+        .map(|r| edge_counts[r.item as usize].to_string().len())
+        .max()
+        .unwrap_or(0)
+        .max(5); // at least "Edges"
 
     let mut table = String::new();
     // Header
     writeln!(
         table,
-        " # | {:<name_width$} |   Score | {:>low_width$} | {:>high_width$} | Edges",
-        "Item", ci_low_header, ci_high_header,
+        "{:>rank_width$} | {:<name_width$} | {:>score_width$} | {:>low_width$} | {:>high_width$} | {:>edges_width$}",
+        "#", "Item", "Score", ci_low_header, ci_high_header, "Edges",
     )
     .unwrap();
     writeln!(
         table,
-        "---|-{}-|---------|-{}-|-{}-|------",
+        "{}-|-{}-|-{}-|-{}-|-{}-|-{}",
+        "-".repeat(rank_width),
         "-".repeat(name_width),
+        "-".repeat(score_width),
         "-".repeat(low_width),
         "-".repeat(high_width),
+        "-".repeat(edges_width),
     )
     .unwrap();
 
@@ -172,7 +199,7 @@ fn format_ranking_table(out: &RankingOutput) -> String {
         let edges = edge_counts[r.item as usize];
         writeln!(
             table,
-            "{:>2} | {:<name_width$} | {:>7.4} | {:>low_width$.2} | {:>high_width$.2} | {:>5}",
+            "{:>rank_width$} | {:<name_width$} | {:>score_width$.4} | {:>low_width$.2} | {:>high_width$.2} | {:>edges_width$}",
             i + 1,
             name,
             r.score,
@@ -347,12 +374,19 @@ pub(crate) fn print_live_table(
         &rankings[..limit]
     };
 
+    let rank_width = show.len().to_string().len().max(2);
     let name_width = show
         .iter()
         .map(|r| names[r.item as usize].chars().count())
         .max()
         .unwrap_or(4)
         .max(4);
+    let score_width = show
+        .iter()
+        .map(|r| format!("{:.4}", r.score).len())
+        .max()
+        .unwrap_or(0)
+        .max(7);
 
     reporter.line(&format!(
         "\n── Refit {} ({}) ──",
@@ -361,7 +395,7 @@ pub(crate) fn print_live_table(
     ));
     for (i, r) in show.iter().enumerate() {
         reporter.line(&format!(
-            " {:>2}. {:<name_width$}  {:>7.4}  [{:.2}, {:.2}]",
+            " {:>rank_width$}. {:<name_width$}  {:>score_width$.4}  [{:.2}, {:.2}]",
             i + 1,
             names[r.item as usize],
             r.score,
@@ -370,7 +404,11 @@ pub(crate) fn print_live_table(
         ));
     }
     if limit > 0 && limit < rankings.len() {
-        reporter.line(&format!("     … and {} more", rankings.len() - limit));
+        reporter.line(&format!(
+            "{}… and {} more",
+            " ".repeat(rank_width + 3),
+            rankings.len() - limit,
+        ));
     }
 }
 
@@ -636,5 +674,76 @@ mod tests {
         for line in &lines_999[1..] {
             assert_eq!(pipes(line), pipes(lines_999[0]), "misaligned 99.9% line: {line}");
         }
+    }
+
+    #[test]
+    fn test_tables_stay_aligned_past_rank_100_and_wide_values() {
+        let n = 105usize;
+        let rankings: Vec<RankedItem> = (0..n)
+            .map(|i| RankedItem {
+                item: i as i64,
+                score: 12.3456 - (i as f64) * 0.25, // spans +12.3456 down to -13.6544 (8 chars)
+                lower_bound: -15.0,
+                upper_bound: 15.0,
+            })
+            .collect();
+        let item_names: Vec<String> = (0..n).map(|i| format!("Item{i}")).collect();
+        let item_hashes: Vec<String> = (0..n).map(|i| format!("{i:016x}")).collect();
+        let mut edge_counts = vec![10usize; n];
+        edge_counts[0] = 123_456; // 6 digits (> "Edges")
+
+        let out = RankingOutput {
+            scoring: ScoringResult {
+                rankings: rankings.clone(),
+                selection_weights: None,
+                partition_log_confidence: None,
+                item_means: vec![0.0; n],
+                item_stds: vec![0.1; n],
+                judge_analytics: vec![],
+                panel_positional_bias: 0.5,
+                panel_positional_bias_ci: (0.45, 0.55),
+            },
+            item_names: item_names.clone(),
+            item_hashes,
+            edge_counts,
+            total_judgements: 1000,
+            loaded_judgements: None,
+            confidence_level: 0.95,
+            judge_names: HashMap::new(),
+            judge_tokens: HashMap::new(),
+            judge_avg_wall_time: HashMap::new(),
+            interim_rankings: None,
+        };
+
+        let table = format_ranking_table(&out);
+        let lines: Vec<&str> = table.lines().collect();
+        assert_eq!(lines.len(), n + 2);
+        assert!(lines[0].starts_with("  # |"), "header: {}", lines[0]);
+        assert!(lines[1].starts_with("----|"), "separator: {}", lines[1]);
+        let pipes = |s: &str| s.match_indices('|').map(|(i, _)| i).collect::<Vec<_>>();
+        for line in &lines[1..] {
+            assert_eq!(pipes(line), pipes(lines[0]), "misaligned line: {line}");
+        }
+        assert!(lines[n + 1].starts_with("105 |"));
+
+        // Live table also aligns rank numbers past 100.
+        struct CaptureReporter(std::sync::Mutex<Vec<String>>);
+        impl Reporter for CaptureReporter {
+            fn line(&self, msg: &str) {
+                self.0.lock().unwrap().push(msg.to_string());
+            }
+            fn raw(&self, text: &str) {
+                self.0.lock().unwrap().push(text.to_string());
+            }
+        }
+        let cap = CaptureReporter(std::sync::Mutex::new(Vec::new()));
+        print_live_table(&rankings, &item_names, 1, 1000, None, 0, &cap);
+        let live_lines = cap.0.lock().unwrap();
+        let dot_cols: Vec<usize> = live_lines[1..]
+            .iter()
+            .map(|l| l.find('.').unwrap())
+            .collect();
+        assert!(dot_cols.iter().all(|&c| c == dot_cols[0]), "misaligned live table: {:?}", &live_lines[1..5]);
+        assert!(live_lines.last().unwrap().starts_with(" 105. "));
     }
 }

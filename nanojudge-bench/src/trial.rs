@@ -276,25 +276,60 @@ pub async fn run(
 /// mirroring the CLI's own table columns (rank, item, score, 95% CI, per-item
 /// edge count).
 fn render_ranking_table(items: &[serde_json::Value]) -> String {
+    let rank_width = items
+        .iter()
+        .map(|it| it["rank"].as_u64().unwrap_or(0).to_string().len())
+        .max()
+        .unwrap_or(0)
+        .max(2);
     let name_width = items
         .iter()
-        .map(|it| it["name"].as_str().unwrap_or("").len())
+        .map(|it| it["name"].as_str().unwrap_or("").chars().count())
         .max()
         .unwrap_or(4)
         .max(4);
+    let score_width = items
+        .iter()
+        .map(|it| format!("{:.4}", it["score"].as_f64().unwrap_or(0.0)).len())
+        .max()
+        .unwrap_or(0)
+        .max(7);
+    let low_width = items
+        .iter()
+        .map(|it| format!("{:.2}", it["lower_bound"].as_f64().unwrap_or(0.0)).len())
+        .max()
+        .unwrap_or(0)
+        .max(10);
+    let high_width = items
+        .iter()
+        .map(|it| format!("{:.2}", it["upper_bound"].as_f64().unwrap_or(0.0)).len())
+        .max()
+        .unwrap_or(0)
+        .max(11);
+    let edges_width = items
+        .iter()
+        .map(|it| it["edges"].as_u64().unwrap_or(0).to_string().len())
+        .max()
+        .unwrap_or(0)
+        .max(5);
 
     let mut out = String::new();
     out.push_str(&format!(
-        " # | {:<name_width$} |   Score | 95% CI Low | 95% CI High | Edges\n",
-        "Item",
+        "{:>rank_width$} | {:<name_width$} | {:>score_width$} | {:>low_width$} | {:>high_width$} | {:>edges_width$}\n",
+        "#", "Item", "Score", "95% CI Low", "95% CI High", "Edges",
     ));
     out.push_str(&format!(
-        "---|-{}-|---------|------------|-------------|------\n",
-        "-".repeat(name_width)
+        "{}-|-{}-|-{}-|-{}-|-{}-|-{}\n",
+        "-".repeat(rank_width),
+        "-".repeat(name_width),
+        "-".repeat(score_width),
+        "-".repeat(low_width),
+        "-".repeat(high_width),
+        "-".repeat(edges_width),
     ));
     for it in items {
         out.push_str(&format!(
-            "{:>2} | {:<name_width$} | {:>7.4} | {:>10.2} | {:>11.2} | {:>5}\n",
+            "{:>rank_width$} | {:<name_width$} | {:>score_width$.4} | {:>low_width$.2} | {:>high_width$.2} | {:>edges_width$}\n",
             it["rank"].as_u64().unwrap_or(0),
             it["name"].as_str().unwrap_or(""),
             it["score"].as_f64().unwrap_or(0.0),
@@ -319,4 +354,36 @@ fn sample_normal(rng: &mut impl Rng) -> f64 {
     let u1: f64 = rng.random::<f64>().max(1e-10);
     let u2: f64 = rng.random::<f64>();
     (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn render_ranking_table_aligns_past_rank_100_and_wide_values() {
+        let items: Vec<serde_json::Value> = (1..=105)
+            .map(|rank| {
+                json!({
+                    "rank": rank,
+                    "name": format!("Item{rank}"),
+                    "score": 12.3456 - (rank as f64) * 0.25,
+                    "lower_bound": -15.0,
+                    "upper_bound": 15.0,
+                    "edges": if rank == 1 { 123_456 } else { 10 },
+                })
+            })
+            .collect();
+        let table = render_ranking_table(&items);
+        let lines: Vec<&str> = table.lines().collect();
+        assert_eq!(lines.len(), 107);
+        assert!(lines[0].starts_with("  # |"), "header: {}", lines[0]);
+        assert!(lines[1].starts_with("----|"), "separator: {}", lines[1]);
+        let pipes = |s: &str| s.match_indices('|').map(|(i, _)| i).collect::<Vec<_>>();
+        for line in &lines[1..] {
+            assert_eq!(pipes(line), pipes(lines[0]), "misaligned line: {line}");
+        }
+        assert!(lines[106].starts_with("105 |"));
+    }
 }
