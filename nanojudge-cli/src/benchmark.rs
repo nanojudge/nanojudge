@@ -39,9 +39,9 @@ struct SingleResult {
     prompt_tokens: u64,
     completion_tokens: u64,
     response_len_chars: usize,
-    /// Parsed `[P(Option 1), P(Option 2)]`; `None` on parse failure or HTTP error.
+    /// Parsed `[P(Option 1), P(Option 2)]`; `None` on parse failure or request error.
     category_probs: Option<[f64; 2]>,
-    http_error: bool,
+    request_error: bool,
     prompt_text: String,
     response_text: String,
 }
@@ -70,9 +70,9 @@ pub struct BenchmarkReport {
     pub total_prompt_tokens: u64,
     pub total_completion_tokens: u64,
     pub latency: Option<LatencyStats>,
-    pub http_errors: usize,
+    pub request_errors: usize,
     pub parseable_count: usize,
-    pub non_http_count: usize,
+    pub answered_count: usize,
     pub avg_response_chars: f64,
     pub logprobs: bool,
     /// Sum of `[P(Option 1), P(Option 2)]` across all parseable judgements
@@ -111,18 +111,18 @@ pub fn print_report(report: &BenchmarkReport) {
 
     println!();
     println!("── Reliability ─────────────────────────────────");
-    if report.non_http_count > 0 {
+    if report.answered_count > 0 {
         println!(
             "Verdict parse rate:    {:.1}%  ({}/{})",
-            report.parseable_count as f64 / report.non_http_count as f64 * 100.0,
+            report.parseable_count as f64 / report.answered_count as f64 * 100.0,
             report.parseable_count,
-            report.non_http_count,
+            report.answered_count,
         );
     }
     println!(
-        "HTTP error rate:       {:.1}%  ({}/{})",
-        report.http_errors as f64 / report.total_judgements as f64 * 100.0,
-        report.http_errors,
+        "Request error rate:    {:.1}%  ({}/{})",
+        report.request_errors as f64 / report.total_judgements as f64 * 100.0,
+        report.request_errors,
         report.total_judgements,
     );
     println!("Avg response length:   {:.0} chars", report.avg_response_chars);
@@ -566,7 +566,7 @@ async fn run_benchmark(
                         completion_tokens,
                         response_len_chars: reply.content.as_ref().map_or(0, |c| c.len()),
                         category_probs: parse_result.category_probs,
-                        http_error: false,
+                        request_error: false,
                         prompt_text: prompt,
                         response_text: reply.content.unwrap_or_else(|| "[NO CONTENT: endpoint returned null]".to_string()),
                     }
@@ -583,9 +583,9 @@ async fn run_benchmark(
                         completion_tokens: 0,
                         response_len_chars: 0,
                         category_probs: None,
-                        http_error: true,
+                        request_error: true,
                         prompt_text: prompt,
-                        response_text: format!("[HTTP ERROR: {e}]"),
+                        response_text: format!("[REQUEST ERROR: {e}]"),
                     }
                 }
             };
@@ -645,7 +645,7 @@ async fn run_benchmark(
     // --- Compute stats ---
 
     // Throughput
-    let successful: Vec<&&SingleResult> = all_results.iter().filter(|r| !r.http_error).collect();
+    let successful: Vec<&&SingleResult> = all_results.iter().filter(|r| !r.request_error).collect();
     let successful_count = successful.len();
     let total_prompt_tokens: u64 = successful.iter().map(|r| r.prompt_tokens).sum();
     let total_completion_tokens: u64 = successful.iter().map(|r| r.completion_tokens).sum();
@@ -673,9 +673,9 @@ async fn run_benchmark(
     };
 
     // Reliability
-    let http_errors = all_results.iter().filter(|r| r.http_error).count();
+    let request_errors = all_results.iter().filter(|r| r.request_error).count();
     let parseable_count = all_results.iter().filter(|r| r.category_probs.is_some()).count();
-    let non_http_count = all_results.len() - http_errors;
+    let answered_count = all_results.len() - request_errors;
 
     // Verdict distribution (Option 1 / Option 2)
     let mut verdict_weights = [0.0f64; 2];
@@ -733,7 +733,7 @@ async fn run_benchmark(
         writeln!(file, "Generated: {} UTC", timestamp.replace('_', " ")).map_err(write_err)?;
         writeln!(file, "Judge: {} | Endpoint: {} | Model: {}", display_name, llm_config.endpoint, llm_config.model).map_err(write_err)?;
         writeln!(file, "Pairs: {} | Judgements: {} | Wall time: {:.1}s", num_pairs, total_judgements, wall_clock_secs).map_err(write_err)?;
-        writeln!(file, "Parse rate: {}/{} ({:.1}%)", parseable_count, non_http_count, parseable_count as f64 / non_http_count.max(1) as f64 * 100.0).map_err(write_err)?;
+        writeln!(file, "Parse rate: {}/{} ({:.1}%)", parseable_count, answered_count, parseable_count as f64 / answered_count.max(1) as f64 * 100.0).map_err(write_err)?;
         writeln!(file).map_err(write_err)?;
 
         let mut judgement_num = 0usize;
@@ -741,8 +741,8 @@ async fn run_benchmark(
             for (direction, results) in [("FORWARD", &forward_results), ("REVERSE", &reverse_results)] {
                 if let Some(ref result) = results[i] {
                     judgement_num += 1;
-                    let status = if result.http_error {
-                        "HTTP ERROR".to_string()
+                    let status = if result.request_error {
+                        "REQUEST ERROR".to_string()
                     } else if let Some(probs) = result.category_probs {
                         if !llm_config.logprobs {
                             let winner = if probs[0] > probs[1] { "Option 1" } else { "Option 2" };
@@ -788,9 +788,9 @@ async fn run_benchmark(
         total_prompt_tokens,
         total_completion_tokens,
         latency,
-        http_errors,
+        request_errors,
         parseable_count,
-        non_http_count,
+        answered_count,
         avg_response_chars,
         logprobs: llm_config.logprobs,
         verdict_weights,

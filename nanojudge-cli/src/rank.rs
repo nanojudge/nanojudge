@@ -1142,9 +1142,34 @@ struct RunTotals {
     /// `ReuseCache`). Included in `total_judgements`.
     reused_judgements: usize,
     total_retries: usize,
-    failed_http: usize,
+    failed_requests: usize,
     failed_parse: usize,
+    first_request_error: Option<String>,
     judge_stats: Vec<JudgeStats>,
+}
+
+/// Format a concise parenthesized breakdown of request failures and unparseable
+/// responses (plus the first request error, if any) for warnings and errors.
+fn format_failure_breakdown(
+    failed_requests: usize,
+    failed_parse: usize,
+    first_request_error: Option<&str>,
+) -> String {
+    let mut parts = Vec::new();
+    if failed_requests > 0 {
+        let noun = if failed_requests == 1 { "request failure" } else { "request failures" };
+        parts.push(format!("{failed_requests} {noun}"));
+    }
+    if failed_parse > 0 {
+        let noun = if failed_parse == 1 { "unparseable response" } else { "unparseable responses" };
+        parts.push(format!("{failed_parse} {noun}"));
+    }
+    match (parts.is_empty(), first_request_error) {
+        (true, None) => String::new(),
+        (true, Some(err)) => format!(" (first error: {err})"),
+        (false, None) => format!(" ({})", parts.join(", ")),
+        (false, Some(err)) => format!(" ({}; first error: {err})", parts.join(", ")),
+    }
 }
 
 /// Return `Error::NoResults` if nothing usable was collected, otherwise run the
@@ -1172,8 +1197,9 @@ fn finish_run(
         judgements_done,
         reused_judgements,
         total_retries,
-        failed_http,
+        failed_requests,
         failed_parse,
+        first_request_error,
         judge_stats,
     } = totals;
 
@@ -1185,7 +1211,13 @@ fn finish_run(
     // (early stop or Ctrl-C). A deliberate stop scores whatever edges exist,
     // including ones seeded from --load-judgements.
     if total_judgements == 0 && !early_stop && !cancelled {
-        return Err(Error::NoResults(format!("All {noun} failed.")));
+        print_max_tokens_warnings(judges, &judge_stats, reporter);
+        let detail = format_failure_breakdown(
+            failed_requests,
+            failed_parse,
+            first_request_error.as_deref(),
+        );
+        return Err(Error::NoResults(format!("All {noun} failed{detail}.")));
     }
     if engine.completed_edges.is_empty() {
         return Err(Error::NoResults(format!("Cancelled before any {noun} completed. No results to score.")));
@@ -1233,10 +1265,13 @@ fn finish_run(
         reporter.line(&format!("Reused results of identical earlier prompts: {reused_judgements}"));
     }
     if total_retries > 0 {
-        reporter.line(&format!("HTTP retries: {total_retries}"));
+        reporter.line(&format!("Request retries: {total_retries}"));
     }
-    if failed_http > 0 {
-        reporter.line(&format!("HTTP failures: {failed_http}"));
+    if failed_requests > 0 {
+        reporter.line(&format!("Request failures: {failed_requests}"));
+        if let Some(ref sample) = first_request_error {
+            reporter.line(&format!("  First request error: {sample}"));
+        }
     }
     if failed_parse > 0 {
         reporter.line(&format!("Unparseable responses: {failed_parse}"));
@@ -1519,8 +1554,9 @@ async fn run_pairwise_judgements(
 
     let mut total_judgements: usize = 0;
     let mut total_retries: usize = 0;
-    let mut failed_http: usize = 0;
+    let mut failed_requests: usize = 0;
     let mut failed_parse: usize = 0;
+    let mut first_request_error: Option<String> = None;
     let mut judge_stats: Vec<JudgeStats> = (0..judges.len()).map(|_| JudgeStats::default()).collect();
 
     let mut cumulative_judge_pairs: Vec<usize> = vec![0; judges.len()];
@@ -1732,6 +1768,9 @@ async fn run_pairwise_judgements(
         }
 
         let mut refit_results: Vec<Edge> = Vec::new();
+        let mut refit_failed_requests: usize = 0;
+        let mut refit_failed_parse: usize = 0;
+        let mut refit_first_error: Option<String> = None;
         let mut judge_last_finish: Vec<Option<std::time::Instant>> = vec![None; judges.len()];
         let mut judge_aborted: Vec<usize> = vec![0; judges.len()];
         let mut workers_aborted = false;
@@ -1845,6 +1884,7 @@ async fn run_pairwise_judgements(
                         ));
                     } else {
                         failed_parse += 1;
+                        refit_failed_parse += 1;
                         if let Some(ref mut writer) = failures_file {
                             let mut line = serde_json::json!({
                                 "refit": refits_run,
@@ -1899,7 +1939,17 @@ async fn run_pairwise_judgements(
                     if entry.is_none() || finished_at > entry.unwrap() {
                         *entry = Some(finished_at);
                     }
-                    failed_http += 1;
+                    failed_requests += 1;
+                    refit_failed_requests += 1;
+                    if refit_first_error.is_none() || first_request_error.is_none() {
+                        let formatted = format!("[{}] {e}", judge_display_names[judge_idx]);
+                        if refit_first_error.is_none() {
+                            refit_first_error = Some(formatted.clone());
+                        }
+                        if first_request_error.is_none() {
+                            first_request_error = Some(formatted);
+                        }
+                    }
                     if resolved.verbose {
                         reporter.line(&format!(
                             "  Error [{}]: {e}",
@@ -1959,11 +2009,14 @@ async fn run_pairwise_judgements(
             ));
         }
 
-        if failed_before_refit == pairs.len() {
+        if failed_before_refit == pairs.len() && !pairs.is_empty() {
+            let detail = format_failure_breakdown(
+                refit_failed_requests,
+                refit_failed_parse,
+                refit_first_error.as_deref(),
+            );
             reporter.line(&format!(
-                "Warning: all {} judgements before refit {} failed. \
-                 If your endpoint requires an API key, ensure it is set via \
-                 --api-key or api_key_env in your config.",
+                "Warning: all {} judgements before refit {} failed{detail}.",
                 pairs.len(),
                 refits_run,
             ));
@@ -1983,7 +2036,7 @@ async fn run_pairwise_judgements(
 
     finish_run(
         &resolved, "judgements", &judges, &judge_info, &item_ids, &titles, &text_hashes, &engine,
-        RunTotals { total_judgements, loaded_judgements, judgements_done, reused_judgements, total_retries, failed_http, failed_parse, judge_stats },
+        RunTotals { total_judgements, loaded_judgements, judgements_done, reused_judgements, total_retries, failed_requests, failed_parse, first_request_error, judge_stats },
         early_stop, cancelled.load(Ordering::Relaxed), interim_rankings, reporter.as_ref(),
     )
 }
@@ -2043,8 +2096,9 @@ async fn run_lineup_judgements(
     // total_judgements counts LLM calls (successfully-parsed lineups).
     let mut total_judgements: usize = 0;
     let mut total_retries: usize = 0;
-    let mut failed_http: usize = 0;
+    let mut failed_requests: usize = 0;
     let mut failed_parse: usize = 0;
+    let mut first_request_error: Option<String> = None;
     let mut judge_stats: Vec<JudgeStats> = (0..judges.len()).map(|_| JudgeStats::default()).collect();
 
     let mut cumulative_judge_pairs: Vec<usize> = vec![0; judges.len()];
@@ -2247,6 +2301,9 @@ async fn run_lineup_judgements(
 
         let mut refit_results: Vec<Edge> = Vec::new();
         let mut calls_before_refit: usize = 0;
+        let mut refit_failed_requests: usize = 0;
+        let mut refit_failed_parse: usize = 0;
+        let mut refit_first_error: Option<String> = None;
         let mut judge_last_finish: Vec<Option<std::time::Instant>> = vec![None; judges.len()];
         let mut judge_aborted: Vec<usize> = vec![0; judges.len()];
         let mut workers_aborted = false;
@@ -2367,6 +2424,7 @@ async fn run_lineup_judgements(
                         refit_results.extend(edges);
                     } else {
                         failed_parse += 1;
+                        refit_failed_parse += 1;
                         if let Some(ref mut writer) = failures_file {
                             let lineup_titles: Vec<&str> = slot_ids
                                 .iter()
@@ -2429,7 +2487,17 @@ async fn run_lineup_judgements(
                     if entry.is_none() || finished_at > entry.unwrap() {
                         *entry = Some(finished_at);
                     }
-                    failed_http += 1;
+                    failed_requests += 1;
+                    refit_failed_requests += 1;
+                    if refit_first_error.is_none() || first_request_error.is_none() {
+                        let formatted = format!("[{}] {e}", judge_display_names[judge_idx]);
+                        if refit_first_error.is_none() {
+                            refit_first_error = Some(formatted.clone());
+                        }
+                        if first_request_error.is_none() {
+                            first_request_error = Some(formatted);
+                        }
+                    }
                     if resolved.verbose {
                         reporter.line(&format!(
                             "  Error [{}]: {e}",
@@ -2487,10 +2555,13 @@ async fn run_lineup_judgements(
         }
 
         if calls_before_refit == 0 && lineups_count > 0 {
+            let detail = format_failure_breakdown(
+                refit_failed_requests,
+                refit_failed_parse,
+                refit_first_error.as_deref(),
+            );
             reporter.line(&format!(
-                "Warning: all {} lineup judgements before refit {} failed. \
-                 If your endpoint requires an API key, ensure it is set via \
-                 --api-key or api_key_env in your config.",
+                "Warning: all {} lineup judgements before refit {} failed{detail}.",
                 lineups_count, refits_run,
             ));
         }
@@ -2509,7 +2580,7 @@ async fn run_lineup_judgements(
 
     finish_run(
         resolved, "lineup judgements", &judges, &judge_info, &item_ids, &titles, &text_hashes, &engine,
-        RunTotals { total_judgements, loaded_judgements, judgements_done, reused_judgements, total_retries, failed_http, failed_parse, judge_stats },
+        RunTotals { total_judgements, loaded_judgements, judgements_done, reused_judgements, total_retries, failed_requests, failed_parse, first_request_error, judge_stats },
         early_stop, cancelled.load(Ordering::Relaxed), interim_rankings, reporter.as_ref(),
     )
 }
@@ -4539,6 +4610,179 @@ mod tests {
         let lines = reporter.0.lock().unwrap();
         assert!(lines.iter().any(|l| l.contains("hit max_tokens on 1/3")), "{lines:?}");
         assert!(lines.iter().any(|l| l.contains("Unparseable responses: 2")), "{lines:?}");
-        assert!(!lines.iter().any(|l| l.contains("HTTP failures:")), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.contains("Request failures:")), "{lines:?}");
+    }
+
+    #[tokio::test]
+    async fn test_non_verbose_run_surfaces_real_failure_causes() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        struct CaptureReporter(std::sync::Mutex<Vec<String>>);
+        impl Reporter for CaptureReporter {
+            fn line(&self, msg: &str) {
+                self.0.lock().unwrap().push(msg.to_string());
+            }
+            fn raw(&self, text: &str) {
+                self.0.lock().unwrap().push(text.to_string());
+            }
+        }
+
+        // 1. Server down (connection refused) without -v: reports connection refused, not "API key".
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let reporter = Arc::new(CaptureReporter(std::sync::Mutex::new(Vec::new())));
+        let req = RankRequest {
+            items: vec![Item::from("A"), Item::from("B")],
+            criteria: vec!["Best".into()],
+            config: config::NanojudgeConfig {
+                logprobs: Some(false),
+                deliberation_enabled: Some(false),
+                judgements_per_item: Some(1),
+                judgements_per_refit: Some(1),
+                retries: Some(0),
+                verbose: Some(false),
+                seed: Some(4),
+                judge: Some(vec![config::JudgeConfig {
+                    endpoint: format!("http://127.0.0.1:{closed_port}"),
+                    model: "local".into(),
+                    temperature: Some(0.0),
+                    reasoning_effort: Some("none".into()),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+            skip_probe: true,
+            ..Default::default()
+        };
+        let err = run_request(req, Arc::new(AtomicBool::new(false)), reporter.clone())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::NoResults(_)), "{err:?}");
+        let err_msg = err.to_string();
+        assert!(err_msg.contains("1 request failure"), "{err_msg}");
+        assert!(err_msg.to_ascii_lowercase().contains("connection refused"), "{err_msg}");
+        assert!(!err_msg.contains("API key"), "{err_msg}");
+        let lines = reporter.0.lock().unwrap().clone();
+        assert!(
+            lines.iter().any(|l| l.contains("1 request failure") && l.to_ascii_lowercase().contains("connection refused")),
+            "{lines:?}"
+        );
+        assert!(!lines.iter().any(|l| l.contains("API key")), "{lines:?}");
+
+        // 2. All unparseable due to max_tokens without -v: prints max_tokens warning and reports unparseable.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let max_tok_body = r#"{"choices":[{"message":{"content":null,"reasoning":"thinking"},"finish_reason":"length"}]}"#;
+        let max_tok_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            max_tok_body.len(),
+            max_tok_body
+        );
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let resp = max_tok_resp.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let reporter2 = Arc::new(CaptureReporter(std::sync::Mutex::new(Vec::new())));
+        let req2 = RankRequest {
+            items: vec![Item::from("A"), Item::from("B")],
+            criteria: vec!["Best".into()],
+            config: config::NanojudgeConfig {
+                logprobs: Some(false),
+                deliberation_enabled: Some(true),
+                judgements_per_item: Some(1),
+                judgements_per_refit: Some(1),
+                retries: Some(0),
+                verbose: Some(false),
+                seed: Some(4),
+                judge: Some(vec![config::JudgeConfig {
+                    endpoint: format!("http://127.0.0.1:{port}"),
+                    model: "local".into(),
+                    temperature: Some(0.0),
+                    reasoning_effort: Some("none".into()),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+            skip_probe: true,
+            ..Default::default()
+        };
+        let err2 = run_request(req2, Arc::new(AtomicBool::new(false)), reporter2.clone())
+            .await
+            .unwrap_err();
+        server.abort();
+        assert!(matches!(err2, Error::NoResults(_)), "{err2:?}");
+        assert!(err2.to_string().contains("1 unparseable response"), "{err2}");
+        let lines2 = reporter2.0.lock().unwrap().clone();
+        assert!(lines2.iter().any(|l| l.contains("hit max_tokens on 1/1")), "{lines2:?}");
+        assert!(!lines2.iter().any(|l| l.contains("API key")), "{lines2:?}");
+
+        // 3. Partial failure with a 200-body provider error without -v: summary names Request failures + first error.
+        let listener3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port3 = listener3.local_addr().unwrap().port();
+        let req_num = Arc::new(AtomicUsize::new(0));
+        let req_srv = req_num.clone();
+        let server3 = tokio::spawn(async move {
+            let err_body = r#"{"error":{"message":"Provider returned error","code":502}}"#;
+            let ok_body = r#"{"choices":[{"message":{"content":"Verdict: Option 1"},"finish_reason":"stop"}]}"#;
+            while let Ok((mut stream, _)) = listener3.accept().await {
+                let n = req_srv.fetch_add(1, Ordering::SeqCst);
+                let body = if n == 0 { err_body } else { ok_body };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let reporter3 = Arc::new(CaptureReporter(std::sync::Mutex::new(Vec::new())));
+        let req3 = RankRequest {
+            items: vec![Item::from("A"), Item::from("B")],
+            criteria: vec!["Best".into()],
+            config: config::NanojudgeConfig {
+                logprobs: Some(false),
+                deliberation_enabled: Some(false),
+                judgements_per_item: Some(2),
+                judgements_per_refit: Some(2),
+                retries: Some(0),
+                verbose: Some(false),
+                seed: Some(4),
+                judge: Some(vec![config::JudgeConfig {
+                    endpoint: format!("http://127.0.0.1:{port3}"),
+                    model: "local".into(),
+                    temperature: Some(0.0),
+                    reasoning_effort: Some("none".into()),
+                    concurrency: Some(1),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+            skip_probe: true,
+            ..Default::default()
+        };
+        let out3 = run_request(req3, Arc::new(AtomicBool::new(false)), reporter3.clone())
+            .await
+            .unwrap();
+        server3.abort();
+        assert_eq!(out3.total_judgements, 1);
+        let lines3 = reporter3.0.lock().unwrap();
+        assert!(lines3.iter().any(|l| l.contains("Request failures: 1")), "{lines3:?}");
+        assert!(
+            lines3.iter().any(|l| l.contains("First request error:") && l.contains("Provider returned error")),
+            "{lines3:?}"
+        );
     }
 }

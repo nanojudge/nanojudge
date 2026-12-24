@@ -80,13 +80,30 @@ fn truncate_for_log(s: &str, max: usize) -> String {
     format!("{}...[{} chars truncated]", truncated, s.len() - truncated.len())
 }
 
-/// Describe a failed request. reqwest's message for a timeout ("error sending
-/// request for url ...") does not say it timed out, so name the limit instead.
-pub(crate) fn describe_request_error(e: &reqwest::Error, timeout: Option<Duration>) -> String {
-    match timeout {
-        Some(t) if e.is_timeout() => format!("timed out after {}s (request_timeout_secs)", t.as_secs_f64()),
-        _ => e.to_string(),
+fn format_api_error_value(err: &serde_json::Value) -> String {
+    match err {
+        serde_json::Value::String(s) => truncate_for_log(s, 500),
+        other => truncate_for_log(&other.to_string(), 500),
     }
+}
+
+/// Describe a failed request, walking its `source()` chain so connection
+/// refused, DNS, TLS, and body-read causes aren't hidden behind reqwest's
+/// generic top-level message ("error sending request for url ...").
+pub(crate) fn describe_request_error(e: &reqwest::Error, timeout: Option<Duration>) -> String {
+    if let (Some(t), true) = (timeout, e.is_timeout()) {
+        return format!("timed out after {}s (request_timeout_secs)", t.as_secs_f64());
+    }
+    let mut parts = vec![e.to_string()];
+    let mut source = std::error::Error::source(e);
+    while let Some(cause) = source {
+        let s = cause.to_string();
+        if !s.is_empty() && parts.last().map(String::as_str) != Some(s.as_str()) {
+            parts.push(s);
+        }
+        source = cause.source();
+    }
+    parts.join(": ")
 }
 
 /// Configuration for the LLM endpoint.
@@ -148,8 +165,9 @@ struct ChatCompletionRequest {
 
 #[derive(Debug, Deserialize)]
 struct ChatCompletionResponse {
-    choices: Vec<Choice>,
+    choices: Option<Vec<Choice>>,
     usage: Option<Usage>,
+    error: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -192,9 +210,10 @@ impl Usage {
 
 #[derive(Debug, Deserialize)]
 struct Choice {
-    message: MessageContent,
+    message: Option<MessageContent>,
     logprobs: Option<ChoiceLogprobs>,
     finish_reason: Option<String>,
+    error: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -320,7 +339,7 @@ pub struct LlmReply {
 /// - `finish_reason == "content_filter"` returns `Ok` with `content_filtered = true`
 ///   and empty logprobs (whether or not partial text came back) so callers never
 ///   parse a verdict, never blame logprobs, and still record the failure with its
-///   text and token usage instead of retrying or counting an HTTP error.
+///   text and token usage instead of retrying or counting a request error.
 /// - Completely blank replies (no visible content and no reasoning) with
 ///   `finish_reason` other than `"length"` or `"content_filter"` are retried
 ///   (`LlmError::Retryable`).
@@ -371,7 +390,11 @@ async fn send_chat_raw(
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        let msg = format!("LLM API returned {status}: {}", truncate_for_log(&body, 500));
+        let msg = if body.trim().is_empty() {
+            format!("LLM API returned {status}")
+        } else {
+            format!("LLM API returned {status}: {}", truncate_for_log(&body, 500))
+        };
         return Err(if matches!(status.as_u16(), 408 | 409 | 425 | 429) || status.is_server_error() {
             LlmError::Retryable(msg)
         } else {
@@ -379,15 +402,40 @@ async fn send_chat_raw(
         });
     }
 
-    let data: ChatCompletionResponse = resp
-        .json()
-        .await
-        .map_err(|e| {
-            LlmError::Retryable(format!("Failed to parse LLM response JSON: {}", describe_request_error(&e, config.request_timeout)))
-        })?;
+    let body = resp.text().await.map_err(|e| {
+        LlmError::Retryable(format!(
+            "Failed to read LLM response body: {}",
+            describe_request_error(&e, config.request_timeout)
+        ))
+    })?;
+    if body.trim().is_empty() {
+        return Err(LlmError::Retryable(
+            "Empty HTTP 200 response body from LLM".into(),
+        ));
+    }
 
-    let choice = data
-        .choices
+    let data: ChatCompletionResponse = serde_json::from_str(&body).map_err(|e| {
+        LlmError::Retryable(format!(
+            "Failed to parse LLM response JSON ({e}): {}",
+            truncate_for_log(&body, 500)
+        ))
+    })?;
+
+    if let Some(err) = data.error {
+        return Err(LlmError::Retryable(format!(
+            "LLM API returned error in 200 response: {}",
+            format_api_error_value(&err)
+        )));
+    }
+
+    let choices = data.choices.ok_or_else(|| {
+        LlmError::Retryable(format!(
+            "LLM response JSON missing choices: {}",
+            truncate_for_log(&body, 500)
+        ))
+    })?;
+
+    let choice = choices
         .into_iter()
         .next()
         .ok_or(LlmError::Retryable("No choices in LLM response".into()))?;
@@ -395,12 +443,28 @@ async fn send_chat_raw(
     // A mid-stream provider error invalidates the reply even if partial text
     // came back (and must not be misread as missing logprobs).
     if choice.finish_reason.as_deref() == Some("error") {
-        return Err(LlmError::Retryable(
-            "LLM response ended with finish_reason: error".into(),
-        ));
+        let msg = match choice.error {
+            Some(ref err) => format!(
+                "LLM response ended with finish_reason: error: {}",
+                format_api_error_value(err)
+            ),
+            None => "LLM response ended with finish_reason: error".into(),
+        };
+        return Err(LlmError::Retryable(msg));
+    }
+    if let Some(ref err) = choice.error {
+        return Err(LlmError::Retryable(format!(
+            "LLM choice returned error: {}",
+            format_api_error_value(err)
+        )));
     }
 
-    let message = choice.message;
+    let message = choice.message.ok_or_else(|| {
+        LlmError::Retryable(format!(
+            "LLM response choice missing message: {}",
+            truncate_for_log(&body, 500)
+        ))
+    })?;
     let reasoning = pick_reasoning(message.reasoning, message.reasoning_content)
         .map_err(|e| LlmError::Fatal(format!("{}: {e}", config.model)))?;
     if let Some(ref usage) = data.usage {
@@ -1206,5 +1270,125 @@ mod tests {
                 assert_eq!(reply.reasoning.as_deref(), Some("Verdict: Option 1"));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn test_request_and_200_error_bodies_report_underlying_cause() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        fn test_config(port: u16) -> LlmConfig {
+            LlmConfig {
+                endpoint: format!("http://127.0.0.1:{port}"),
+                model: "mock".to_string(),
+                api_key: None,
+                temperature: 0.0,
+                presence_penalty: None,
+                top_p: None,
+                logprobs: false,
+                max_tokens: 16,
+                reasoning_effort: Some("none".to_string()),
+                chat_template_kwargs: None,
+                provider: None,
+                request_timeout: None,
+            }
+        }
+
+        async fn run_raw_body(body: &str) -> Result<(ParseResult, LlmReply), LlmError> {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+
+            let client = Client::new();
+            let result = send_pair_judgement_request(&client, &test_config(port), "prompt", 0.95).await;
+            server.await.unwrap();
+            result
+        }
+
+        // 1. Refused connection includes the underlying OS cause (not bare "error sending request").
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+        let err = send_pair_judgement_request(&Client::new(), &test_config(closed_port), "prompt", 0.95)
+            .await
+            .err()
+            .expect("closed port must fail");
+        assert!(
+            matches!(err, LlmError::Retryable(ref s) if s.to_ascii_lowercase().contains("connection refused")),
+            "expected underlying connection refused cause, got: {err:?}"
+        );
+
+        // 2. Provider error inside HTTP 200 (with or without choices) surfaces the error payload.
+        for (body, expected) in [
+            (r#"{"error":{"message":"Provider returned error","code":502}}"#, "Provider returned error"),
+            (r#"{"error":{"message":"Rate limited"},"choices":[]}"#, "Rate limited"),
+            (r#"{"error":"upstream down"}"#, "upstream down"),
+        ] {
+            let err = run_raw_body(body).await.err().expect("200 error payload must fail");
+            assert!(
+                matches!(err, LlmError::Retryable(ref s) if s.contains("200 response") && s.contains(expected)),
+                "body={body}: {err:?}"
+            );
+        }
+
+        // 2b. Choice-level error (e.g. OpenRouter's `choices[0].error` alongside
+        //     `finish_reason: "error"`, with or without `message`, or standalone).
+        for (body, expected) in [
+            (
+                r#"{"choices":[{"message":{"content":"partial"},"finish_reason":"error","error":{"message":"Upstream GPU overloaded","code":503}}]}"#,
+                "Upstream GPU overloaded",
+            ),
+            (
+                r#"{"choices":[{"finish_reason":"error","error":"provider crashed"}]}"#,
+                "provider crashed",
+            ),
+            (
+                r#"{"choices":[{"message":{"content":"Verdict: Option 1"},"finish_reason":"stop","error":{"message":"stream interrupted"}}]}"#,
+                "stream interrupted",
+            ),
+        ] {
+            let err = run_raw_body(body).await.err().expect("choice error payload must fail");
+            assert!(
+                matches!(err, LlmError::Retryable(ref s) if s.contains(expected)),
+                "body={body}: {err:?}"
+            );
+        }
+
+        // 3. Explicit `"error": null` (top-level and per-choice) on a normal reply still succeeds.
+        let (parsed, _) = run_raw_body(
+            r#"{"error":null,"choices":[{"error":null,"message":{"content":"Verdict: Option 1"},"finish_reason":"stop"}]}"#,
+        )
+        .await
+        .expect("explicit null error must not fail");
+        assert_eq!(parsed.category_probs, Some([1.0, 0.0]));
+
+        // 4. Non-JSON 200 body, empty 200 body, and JSON missing `choices` all report useful context.
+        let err = run_raw_body("<html>502 Bad Gateway</html>").await.err().unwrap();
+        assert!(
+            matches!(err, LlmError::Retryable(ref s) if s.contains("502 Bad Gateway")),
+            "{err:?}"
+        );
+
+        let err = run_raw_body("").await.err().unwrap();
+        assert!(
+            matches!(err, LlmError::Retryable(ref s) if s.contains("Empty HTTP 200 response body")),
+            "{err:?}"
+        );
+
+        let err = run_raw_body(r#"{"status":"ok"}"#).await.err().unwrap();
+        assert!(
+            matches!(err, LlmError::Retryable(ref s) if s.contains("missing choices") && s.contains("status")),
+            "{err:?}"
+        );
     }
 }
