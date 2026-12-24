@@ -61,22 +61,20 @@ fn title_from_text(text: &str) -> String {
     }
 }
 
-/// Parse a string as either a JSON array of strings or plain text (one item per line).
-fn parse_items_from_str(content: &str) -> crate::Result<Vec<String>> {
-    let trimmed = content.trim();
-    if trimmed.starts_with('[') {
-        // Try JSON array
-        let items: Vec<String> = serde_json::from_str(trimmed)
-            .map_err(|e| Error::Input(format!("File looks like JSON but failed to parse: {e}")))?;
-        Ok(items.into_iter().filter(|s| !s.trim().is_empty()).collect())
-    } else {
-        // Plain text, one item per line
-        Ok(trimmed
-            .lines()
-            .map(|l| l.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect())
-    }
+/// Parse a `.json` items file as a JSON array of strings.
+fn parse_json_items(content: &str) -> crate::Result<Vec<String>> {
+    let items: Vec<String> = serde_json::from_str(content.trim())
+        .map_err(|e| Error::Input(format!("Failed to parse JSON items: {e}")))?;
+    Ok(items.into_iter().filter(|s| !s.trim().is_empty()).collect())
+}
+
+/// Parse plain-text items, one non-empty trimmed line per item.
+fn parse_text_items(content: &str) -> Vec<String> {
+    content
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
 }
 
 /// Load items from all sources: --items file/dir, --item inline args, or stdin.
@@ -159,10 +157,18 @@ fn load_items_from(
                 "Found {total} files, loaded {loaded}, skipped {skipped} (unsupported format or empty)"
             ));
         } else {
-            // File mode: one item per line or JSON array
+            // File mode: `.json` is a JSON array of strings; everything else is one item per line.
             let content = std::fs::read_to_string(path)
                 .map_err(|e| Error::Io(format!("Failed to read items file {}: {e}", path.display())))?;
-            texts = parse_items_from_str(&content)?;
+            let is_json = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+            texts = if is_json {
+                parse_json_items(&content)?
+            } else {
+                parse_text_items(&content)
+            };
             titles = texts.iter().map(|t| title_from_text(t)).collect();
         }
     }
@@ -177,10 +183,10 @@ fn load_items_from(
         texts.push(trimmed.to_string());
     }
 
-    // From stdin (only if no file/dir and no inline items)
+    // From stdin (only if no file/dir and no inline items): plain text, one item per line.
     if items_path.is_none() && inline_items.is_empty() {
         let content = read_stdin()?;
-        texts = parse_items_from_str(&content)?;
+        texts = parse_text_items(&content);
         titles = texts.iter().map(|t| title_from_text(t)).collect();
     }
 
@@ -280,8 +286,8 @@ mod tests {
         assert_eq!(titles, vec!["first", "second"]);
         assert_eq!(texts, vec!["first", "second"]);
 
-        // Also verify file mode with JSON array works through load_items_from.
-        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        // Also verify `.json` file mode with JSON array works through load_items_from.
+        let mut tmp = tempfile::Builder::new().suffix(".json").tempfile().unwrap();
         write!(tmp, r#"["one", "two"]"#).unwrap();
         let (_, texts) = load_items_from(Some(tmp.path()), &[], &SilentReporter, unused_stdin).unwrap();
         assert_eq!(texts, vec!["one", "two"]);
@@ -308,5 +314,37 @@ mod tests {
 
         let err = validate_items(vec![Item::from("only one")]).unwrap_err();
         assert!(matches!(err, Error::Input(_)) && err.to_string().contains("at least 2"));
+    }
+
+    #[test]
+    fn json_files_parse_strictly_and_text_files_or_stdin_always_read_lines() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Plain-text .txt files always load one item per line, regardless of leading '[' or '["'.
+        let txt_path = dir.path().join("movies.txt");
+        std::fs::write(&txt_path, "[REC]\n[\"Heroes\"] Bowie\n[ ] Alien\nThe Thing [1982]\n").unwrap();
+        let (_, texts) = load_items_from(Some(&txt_path), &[], &SilentReporter, unused_stdin).unwrap();
+        assert_eq!(texts, vec!["[REC]", "[\"Heroes\"] Bowie", "[ ] Alien", "The Thing [1982]"]);
+
+        // Stdin is always plain text, one item per line.
+        let (_, texts) = load_items_from(None, &[], &SilentReporter, || {
+            Ok("[2024] First\n[ ] Second\n".into())
+        })
+        .unwrap();
+        assert_eq!(texts, vec!["[2024] First", "[ ] Second"]);
+
+        // `.json` files (case-insensitive) parse strictly as JSON arrays of strings.
+        let ok_json = dir.path().join("items.JSON");
+        std::fs::write(&ok_json, "[\n  \"[REC]\",\n  \"Alien\"\n]\n").unwrap();
+        let (_, texts) = load_items_from(Some(&ok_json), &[], &SilentReporter, unused_stdin).unwrap();
+        assert_eq!(texts, vec!["[REC]", "Alien"]);
+
+        for bad in ["[1, 2]", "[\"one\", \"two\",]", "plain\nlines\n", ""] {
+            let bad_json = dir.path().join("bad.json");
+            std::fs::write(&bad_json, bad).unwrap();
+            let err = load_items_from(Some(&bad_json), &[], &SilentReporter, unused_stdin).unwrap_err();
+            assert!(matches!(err, Error::Input(_)), "bad={bad:?}: {err:?}");
+            assert!(err.to_string().contains("Failed to parse JSON items"), "bad={bad:?}: {err}");
+        }
     }
 }

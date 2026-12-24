@@ -353,7 +353,7 @@ pub struct RankArgs {
     #[arg(long, conflicts_with = "criterion")]
     pub criterion_file: Option<PathBuf>,
 
-    /// File with one item per line, or a directory of text files (each file = one item)
+    /// File with items (one per line, or a .json array of strings), or a directory of text files (each file = one item)
     #[arg(long)]
     pub items: Option<PathBuf>,
 
