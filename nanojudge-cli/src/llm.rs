@@ -72,7 +72,7 @@ impl FatalSlot {
     }
 }
 
-fn truncate_for_log(s: &str, max: usize) -> String {
+pub(crate) fn truncate_for_log(s: &str, max: usize) -> String {
     if s.len() <= max {
         return s.to_string();
     }
@@ -80,7 +80,7 @@ fn truncate_for_log(s: &str, max: usize) -> String {
     format!("{}...[{} chars truncated]", truncated, s.len() - truncated.len())
 }
 
-fn format_api_error_value(err: &serde_json::Value) -> String {
+pub(crate) fn format_api_error_value(err: &serde_json::Value) -> String {
     match err {
         serde_json::Value::String(s) => truncate_for_log(s, 500),
         other => truncate_for_log(&other.to_string(), 500),

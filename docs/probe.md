@@ -43,7 +43,7 @@ A "can't tell" finding counts against the judge. `rank` only checks judges with 
 
 Probe results are saved to `probes.jsonl` in a `nanojudge` folder in the user data directory (`~/.local/share/nanojudge/` on Linux). The file is append-only: each probe adds a new line, and old records are never deleted or overwritten. Each record keeps the raw requests (never headers, so API keys stay out of the file) and responses along with the findings, so new findings can later be worked out from old probes without probing again.
 
-A run uses the most recent record whose URL, model, `logprobs`, `reasoning_effort`, `chat_template_kwargs` and `provider` match the judge. Changing one of these settings starts a new probe; changing others, such as temperature, doesn't. Records from an older version of the probe are ignored. After fixing an endpoint, run `nanojudge probe` to replace its saved result.
+A run uses the most recent record whose URL, model, `logprobs`, `reasoning_effort`, `chat_template_kwargs` and `provider` match the judge. Changing one of these settings starts a new probe; changing others, such as temperature, doesn't. If the latest probe got no usable reply or hit a transient request error (such as a connection error, timeout, 5xx, 200-body error, `finish_reason: "error"`, or blank reply), the next run probes again automatically instead of reusing the failed record. Records from an older version of the probe are ignored. After fixing an endpoint whose probe did respond but failed a check (such as missing logprobs), run `nanojudge probe` to replace its saved result.
 
 ## Routing endpoints are not supported
 

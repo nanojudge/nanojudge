@@ -11,7 +11,10 @@ use serde_json::{json, Value};
 use crate::args::{ConfigArgs, ProbeArgs};
 use crate::config;
 use crate::Error;
-use crate::llm::{build_completions_url, describe_request_error, TOP_LOGPROBS};
+use crate::llm::{
+    build_completions_url, describe_request_error, format_api_error_value, truncate_for_log,
+    TOP_LOGPROBS,
+};
 use crate::report::Reporter;
 use crate::resolve::{resolve_config, resolve_judges, ResolvedJudge, NO_DELIBERATION_MAX_TOKENS};
 
@@ -150,8 +153,9 @@ async fn run_judges(
 /// A probe belongs to a judge when the URL, model, `logprobs`,
 /// `reasoning_effort`, `chat_template_kwargs` and `provider` match, and it's
 /// in the current format. Other settings don't change what the probe tests,
-/// except that a failed probe is redone under a longer `request_timeout_secs`
-/// or larger `max_tokens` (see `reprobe_reason`).
+/// except that a failed probe is redone when it got no usable reply, had a
+/// transient request failure, or is now run under a longer
+/// `request_timeout_secs` or larger `max_tokens` (see `reprobe_reason`).
 pub(crate) async fn check_judges<'a>(
     judges: impl IntoIterator<Item = &'a ResolvedJudge>,
     records_path: Option<&Path>,
@@ -164,6 +168,7 @@ pub(crate) async fn check_judges<'a>(
     let client = Client::new();
 
     let mut problems = Vec::new();
+    let mut has_cached_problem = false;
     for judge in judges {
         let record = if let Some(path) = records_path {
             let latest = latest_record(&records, judge);
@@ -172,7 +177,7 @@ pub(crate) async fn check_judges<'a>(
                 Some(record) => {
                     let reason = reprobe_reason(record, judge).expect("checked above");
                     reporter.line(&format!(
-                        "The last probe of {} failed under {reason}. Probing it again; records: {}",
+                        "The last probe of {} {reason}. Probing it again; records: {}",
                         judge.display_name, path.display()
                     ));
                     let record = probe_judge(&client, judge, reporter).await?;
@@ -193,13 +198,23 @@ pub(crate) async fn check_judges<'a>(
             reporter.line(&format!("Probing {}", judge.display_name));
             probe_judge(&client, judge, reporter).await?
         };
-        for p in judge_problems(judge, &record["findings"]) {
-            problems.push(format!("{}: {p}", judge.display_name));
+        let judge_probs = judge_problems(judge, &record["findings"]);
+        if !judge_probs.is_empty() {
+            if reprobe_reason(&record, judge).is_none() {
+                has_cached_problem = true;
+            }
+            for p in judge_probs {
+                problems.push(format!("{}: {p}", judge.display_name));
+            }
         }
     }
 
     if !problems.is_empty() {
         let detail = match records_path {
+            Some(path) if !has_cached_problem => format!(
+                "Fix the endpoint or credentials and try again (failed probes without a usable reply are retried automatically). Probe records: {}",
+                path.display()
+            ),
             Some(path) => format!(
                 "Change the judge settings, or fix the endpoint and run `nanojudge probe` to probe it again. Probe records: {}",
                 path.display()
@@ -246,13 +261,39 @@ fn latest_record<'a>(records: &'a [Value], judge: &ResolvedJudge) -> Option<&'a 
     })
 }
 
+/// True if any recorded probe request hit a transport error, a retryable HTTP
+/// status (408/409/425/429/5xx), or a 2xx reply with no usable choice (such as
+/// a 200-body provider error, `finish_reason: "error"`, or a blank reply), as
+/// opposed to a definitive response from the endpoint.
+fn had_transient_request_failure(record: &Value) -> bool {
+    record["requests"].as_array().is_some_and(|rs| {
+        rs.iter().any(|r| {
+            !r["error"].is_null()
+                || r["http_status"]
+                    .as_u64()
+                    .is_some_and(|s| matches!(s, 408 | 409 | 425 | 429 | 500..=599))
+                || (r["http_status"]
+                    .as_u64()
+                    .is_some_and(|s| (200..=299).contains(&s))
+                    && r.get("response").is_some_and(|resp| first_choice(resp).is_none()))
+        })
+    })
+}
+
 /// Why a judge's latest probe should be redone instead of reused, or `None` if
-/// it can stand in. A passed probe is always reused. A failed one is redone
-/// when `request_timeout_secs` is now longer (unset counts as longest) or
-/// `max_tokens` is now larger, since tighter limits may be why it failed.
+/// it can stand in. A passed probe is always reused. A failed probe is redone
+/// when the endpoint gave no usable reply or hit a transient request failure
+/// (e.g. server down, wrong key, timeout, 5xx), or when `request_timeout_secs`
+/// is now longer (unset counts as longest) or `max_tokens` is now larger.
 fn reprobe_reason(record: &Value, judge: &ResolvedJudge) -> Option<&'static str> {
     if judge_problems(judge, &record["findings"]).is_empty() {
         return None;
+    }
+    if record["findings"]["responded"].as_bool() != Some(true) {
+        return Some("got no usable reply");
+    }
+    if had_transient_request_failure(record) {
+        return Some("had a request error");
     }
     let old = record["settings"]["request_timeout_secs"].as_f64();
     let new = judge.request_timeout.map(|t| t.as_secs_f64());
@@ -262,13 +303,13 @@ fn reprobe_reason(record: &Value, judge: &ResolvedJudge) -> Option<&'static str>
         (None, _) => false,
     };
     if longer {
-        return Some("a shorter request_timeout_secs");
+        return Some("failed under a shorter request_timeout_secs");
     }
     if record["settings"]["max_tokens"]
         .as_u64()
         .is_some_and(|old| u64::from(judge.max_tokens) > old)
     {
-        return Some("a smaller max_tokens");
+        return Some("failed under a smaller max_tokens");
     }
     None
 }
@@ -408,11 +449,49 @@ fn finding_str(finding: Option<bool>) -> &'static str {
     }
 }
 
-/// The first choice of a reply. None if the response isn't a usable reply
-/// (an HTTP error body, a failed request, text that isn't JSON).
+/// The first choice of a reply. None if the response isn't a usable reply:
+/// an HTTP error body, a failed request, non-JSON text, a 200-body or
+/// choice-level `error`, `finish_reason == "error"`, or a completely blank
+/// reply (no visible content, no reasoning text/tokens, not cut off by
+/// `max_tokens`, and not enough completion tokens to indicate hidden reasoning).
 fn first_choice(response: &Value) -> Option<&Value> {
+    if !response["error"].is_null() {
+        return None;
+    }
     let choice = response.get("choices")?.get(0)?;
-    choice.get("message")?;
+    if !choice["error"].is_null() || choice["finish_reason"].as_str() == Some("error") {
+        return None;
+    }
+    let message = choice.get("message")?;
+    let has_content = message
+        .get("content")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty());
+    let has_reasoning = message
+        .get("reasoning")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+        || message
+            .get("reasoning_content")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty());
+    let has_reasoning_tokens = response
+        .pointer("/usage/completion_tokens_details/reasoning_tokens")
+        .and_then(Value::as_u64)
+        .is_some_and(|n| n > 0);
+    let has_hidden_reasoning_tokens = response
+        .pointer("/usage/completion_tokens")
+        .and_then(Value::as_u64)
+        .is_some_and(|n| n > PROBE_SPECIAL_TOKEN_ALLOWANCE);
+    let hit_max_tokens = choice["finish_reason"].as_str() == Some("length");
+    if !has_content
+        && !has_reasoning
+        && !has_reasoning_tokens
+        && !has_hidden_reasoning_tokens
+        && !hit_max_tokens
+    {
+        return None;
+    }
     Some(choice)
 }
 
@@ -528,7 +607,10 @@ async fn send_test(
 
     match (&http_status, &error) {
         (_, Some(e)) => reporter.line(&format!("  {test}: {e}")),
-        (Some(s), None) => reporter.line(&format!("  {test}: HTTP {s} in {elapsed_ms} ms")),
+        (Some(s), None) => match response.as_ref().and_then(|r| describe_probe_response_error(*s, r)) {
+            Some(detail) => reporter.line(&format!("  {test}: HTTP {s} in {elapsed_ms} ms: {detail}")),
+            None => reporter.line(&format!("  {test}: HTTP {s} in {elapsed_ms} ms")),
+        },
         (None, None) => unreachable!("a request with no status always has an error"),
     }
 
@@ -540,6 +622,78 @@ async fn send_test(
         "error": error,
         "elapsed_ms": elapsed_ms,
     })
+}
+
+/// Short error summary to print alongside `HTTP {status} in {ms} ms` when a
+/// probe request returned a non-2xx error body or an unusable 2xx reply.
+fn describe_probe_response_error(status: u16, response: &Value) -> Option<String> {
+    if !(200..=299).contains(&status) {
+        if !response["error"].is_null() {
+            return Some(format_api_error_value(&response["error"]));
+        }
+        return match response {
+            Value::String(s) => {
+                let trimmed = s.trim();
+                (!trimmed.is_empty()).then(|| truncate_for_log(trimmed, 500))
+            }
+            Value::Null => None,
+            other => Some(truncate_for_log(&other.to_string(), 500)),
+        };
+    }
+
+    if first_choice(response).is_some() {
+        return None;
+    }
+
+    if !response["error"].is_null() {
+        return Some(format!(
+            "error in {status} response: {}",
+            format_api_error_value(&response["error"])
+        ));
+    }
+    if let Some(choice) = response.get("choices").and_then(|c| c.get(0)) {
+        if choice["finish_reason"].as_str() == Some("error") {
+            return Some(if !choice["error"].is_null() {
+                format!(
+                    "finish_reason: error: {}",
+                    format_api_error_value(&choice["error"])
+                )
+            } else {
+                "finish_reason: error".into()
+            });
+        }
+        if !choice["error"].is_null() {
+            return Some(format!(
+                "choice error: {}",
+                format_api_error_value(&choice["error"])
+            ));
+        }
+        if choice.get("message").is_none() {
+            return Some(format!(
+                "choice missing message: {}",
+                truncate_for_log(&response.to_string(), 500)
+            ));
+        }
+        let reason = choice["finish_reason"].as_str().unwrap_or("none");
+        return Some(format!("empty response (finish_reason: {reason})"));
+    }
+    if response.get("choices").and_then(Value::as_array).is_some() {
+        return Some("no choices in response".into());
+    }
+    match response {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            Some(if trimmed.is_empty() {
+                "empty response body".into()
+            } else {
+                format!("non-JSON response: {}", truncate_for_log(trimmed, 500))
+            })
+        }
+        other => Some(format!(
+            "unexpected JSON (missing choices): {}",
+            truncate_for_log(&other.to_string(), 500)
+        )),
+    }
 }
 
 fn unix_ms() -> crate::Result<u64> {
@@ -701,33 +855,119 @@ mod tests {
     }
 
     #[test]
-    fn failed_probe_is_redone_under_a_longer_timeout_or_larger_max_tokens() {
+    fn failed_probe_reprobes_on_no_reply_transient_error_or_looser_limits() {
         use std::time::Duration;
         let url = "http://127.0.0.1:8001/v1/chat/completions";
-        let mut passed = record(url, "m", false, None, Value::Null, 1);
+        let mut passed = record(url, "m", true, None, Value::Null, 1);
         passed["findings"] = good_findings();
-        let mut failed = record(url, "m", false, None, Value::Null, 2);
-        failed["findings"] = json!({"responded": false});
-        failed["settings"]["request_timeout_secs"] = json!(5);
-        failed["settings"]["max_tokens"] = json!(64);
-        let mut failed_unset = record(url, "m", false, None, Value::Null, 3);
-        failed_unset["findings"] = json!({"responded": false});
 
-        let mut j = judge(None, false);
+        // A probe that got no usable reply (server down, 401, 503, timeout) is
+        // always re-probed regardless of timeout or max_tokens.
+        let mut no_reply = record(url, "m", false, None, Value::Null, 2);
+        no_reply["findings"] = json!({"responded": false});
+        no_reply["settings"]["request_timeout_secs"] = json!(5);
+        no_reply["settings"]["max_tokens"] = json!(64);
+        let mut no_reply_unset = record(url, "m", false, None, Value::Null, 3);
+        no_reply_unset["findings"] = json!({"responded": false});
+
+        // A probe that responded cleanly but failed a capability check (e.g. no logprobs)
+        // stays cached until timeout or max_tokens is loosened.
+        let mut no_logprobs = record(url, "m", true, None, Value::Null, 4);
+        no_logprobs["findings"] = json!({
+            "responded": true,
+            "reasoned": false,
+            "logprobs_returned": false,
+            "top_logprobs_returned": null,
+            "max_tokens_respected": true,
+        });
+        no_logprobs["settings"]["request_timeout_secs"] = json!(5);
+        no_logprobs["settings"]["max_tokens"] = json!(64);
+        no_logprobs["requests"] = json!([
+            {"test": "probe", "http_status": 200, "error": null},
+            {"test": "logprobs", "http_status": 200, "error": null},
+        ]);
+        let mut no_logprobs_unset = no_logprobs.clone();
+        no_logprobs_unset["settings"]["request_timeout_secs"] = Value::Null;
+
+        // A probe that responded on the main check but hit a transport error or 5xx on
+        // the logprobs request is re-probed even with unchanged limits.
+        let mut lp_transport_err = no_logprobs_unset.clone();
+        lp_transport_err["findings"]["logprobs_returned"] = Value::Null;
+        lp_transport_err["requests"][1] = json!({"test": "logprobs", "http_status": null, "error": "connection reset"});
+
+        let mut lp_503 = no_logprobs_unset.clone();
+        lp_503["findings"]["logprobs_returned"] = Value::Null;
+        lp_503["requests"][1] = json!({"test": "logprobs", "http_status": 503, "error": null});
+
+        // A 200 OK logprobs reply carrying an error, finish_reason: error, or blank body is transient.
+        let mut lp_200_error = no_logprobs_unset.clone();
+        lp_200_error["findings"]["logprobs_returned"] = Value::Null;
+        lp_200_error["requests"][1] = json!({
+            "test": "logprobs",
+            "http_status": 200,
+            "error": null,
+            "response": {"error": {"message": "Provider returned error", "code": 502}}
+        });
+
+        let mut lp_finish_error = no_logprobs_unset.clone();
+        lp_finish_error["findings"]["logprobs_returned"] = Value::Null;
+        lp_finish_error["requests"][1] = json!({
+            "test": "logprobs",
+            "http_status": 200,
+            "error": null,
+            "response": {"choices": [{"message": {"content": "A"}, "finish_reason": "error"}]}
+        });
+
+        let mut lp_blank = no_logprobs_unset.clone();
+        lp_blank["findings"]["logprobs_returned"] = Value::Null;
+        lp_blank["requests"][1] = json!({
+            "test": "logprobs",
+            "http_status": 200,
+            "error": null,
+            "response": {"choices": [{"message": {"content": ""}, "finish_reason": "stop"}]}
+        });
+
+        // A blank logprobs reply that hit max_tokens is NOT transient (model ran out of tokens thinking).
+        let mut lp_max_tokens_blank = no_logprobs_unset.clone();
+        lp_max_tokens_blank["requests"][1] = json!({
+            "test": "logprobs",
+            "http_status": 200,
+            "error": null,
+            "response": {
+                "choices": [{"message": {"content": null}, "finish_reason": "length"}],
+                "usage": {"completion_tokens": 64}
+            }
+        });
+
+        // HTTP 400 rejecting logprobs is definitive, not transient.
+        let mut lp_400 = no_logprobs_unset.clone();
+        lp_400["findings"]["logprobs_returned"] = Value::Null;
+        lp_400["requests"][1] = json!({"test": "logprobs", "http_status": 400, "error": null});
+
+        let mut j = judge(None, true);
         j.max_tokens = 64;
         for (timeout, failed_reusable) in [(Some(1.0), true), (Some(5.0), true), (Some(5.5), false), (None, false)] {
             j.request_timeout = timeout.map(Duration::from_secs_f64);
             assert!(reprobe_reason(&passed, &j).is_none());
-            assert_eq!(reprobe_reason(&failed, &j).is_none(), failed_reusable, "timeout {timeout:?}");
-            // A failed probe with no timeout already waited indefinitely.
-            assert!(reprobe_reason(&failed_unset, &j).is_none());
+            assert_eq!(reprobe_reason(&no_reply, &j), Some("got no usable reply"));
+            assert_eq!(reprobe_reason(&no_reply_unset, &j), Some("got no usable reply"));
+            assert_eq!(reprobe_reason(&lp_transport_err, &j), Some("had a request error"));
+            assert_eq!(reprobe_reason(&lp_503, &j), Some("had a request error"));
+            assert_eq!(reprobe_reason(&lp_200_error, &j), Some("had a request error"));
+            assert_eq!(reprobe_reason(&lp_finish_error, &j), Some("had a request error"));
+            assert_eq!(reprobe_reason(&lp_blank, &j), Some("had a request error"));
+            assert!(reprobe_reason(&lp_max_tokens_blank, &j).is_none());
+            assert!(reprobe_reason(&lp_400, &j).is_none());
+            assert_eq!(reprobe_reason(&no_logprobs, &j).is_none(), failed_reusable, "timeout {timeout:?}");
+            // A definitive failed probe with no timeout already waited indefinitely.
+            assert!(reprobe_reason(&no_logprobs_unset, &j).is_none());
         }
 
         // Larger max_tokens re-probes a failed record, never a passed one.
         j.request_timeout = Some(Duration::from_secs(5));
         j.max_tokens = 128;
         assert!(reprobe_reason(&passed, &j).is_none());
-        assert_eq!(reprobe_reason(&failed, &j), Some("a smaller max_tokens"));
+        assert_eq!(reprobe_reason(&no_logprobs, &j), Some("failed under a smaller max_tokens"));
     }
 
     #[test]
@@ -917,5 +1157,243 @@ mod tests {
         assert!(!err.to_string().contains("Probe records:"), "{err}");
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn check_judges_reprobes_after_unusable_reply_and_caches_definitive_results() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use crate::report::SilentReporter;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let req_count = Arc::new(AtomicUsize::new(0));
+        let req_srv = req_count.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let n = req_srv.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let _ = stream.read(&mut buf).await;
+                    let resp = if n == 0 {
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndown".to_string()
+                    } else {
+                        let body = json!({
+                            "choices": [{"message": {"content": "218263\n218263"}, "finish_reason": "length"}],
+                            "usage": {"prompt_tokens": 10, "completion_tokens": 16}
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    };
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let probes_file = dir.path().join("probes.jsonl");
+
+        let mut ok_judge = judge(Some("none"), false);
+        ok_judge.endpoint = format!("http://127.0.0.1:{port}");
+        ok_judge.model = "mock-judge".into();
+
+        // 1. First run sees 503 (responded: false) -> fails and records it.
+        let err = check_judges([&ok_judge], Some(&probes_file), &SilentReporter)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Probe(_)), "{err:?}");
+        assert_eq!(req_count.load(Ordering::SeqCst), 1);
+
+        // 2. Second run automatically re-probes because the last probe got no usable reply -> passes!
+        check_judges([&ok_judge], Some(&probes_file), &SilentReporter)
+            .await
+            .unwrap();
+        assert_eq!(req_count.load(Ordering::SeqCst), 2);
+
+        // 3. Third run reuses the passed probe without hitting the server.
+        check_judges([&ok_judge], Some(&probes_file), &SilentReporter)
+            .await
+            .unwrap();
+        assert_eq!(req_count.load(Ordering::SeqCst), 2);
+
+        // 4. A judge that gets a definitive 200 reply without logprobs stays cached as failed.
+        let mut no_lp_judge = judge(Some("none"), true);
+        no_lp_judge.endpoint = format!("http://127.0.0.1:{port}");
+        no_lp_judge.model = "mock-judge".into();
+        let err = check_judges([&no_lp_judge], Some(&probes_file), &SilentReporter)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Probe(_)), "{err:?}");
+        assert_eq!(req_count.load(Ordering::SeqCst), 4); // main + logprobs
+
+        let err2 = check_judges([&no_lp_judge], Some(&probes_file), &SilentReporter)
+            .await
+            .unwrap_err();
+        assert!(matches!(err2, Error::Probe(_)), "{err2:?}");
+        assert_eq!(req_count.load(Ordering::SeqCst), 4); // cached, not re-probed
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn check_judges_recovers_from_200_error_finish_error_and_blank_replies() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use crate::report::SilentReporter;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let ok_main = json!({
+            "choices": [{"message": {"content": "218263\n218263"}, "finish_reason": "length"}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 16}
+        });
+        let alts: Vec<Value> = (0..TOP_LOGPROBS).map(|i| json!({"token": format!("t{i}"), "logprob": -1.0})).collect();
+        let ok_lp = json!({
+            "choices": [{
+                "message": {"content": "A"},
+                "finish_reason": "stop",
+                "logprobs": {"content": [{"token": "A", "top_logprobs": alts}]}
+            }],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 1}
+        });
+
+        let glitch_bodies = [
+            json!({"error": {"message": "Provider returned error", "code": 502}}),
+            json!({"choices": [{"message": {"content": "A"}, "finish_reason": "error", "error": {"message": "GPU overloaded"}}]}),
+            json!({"choices": [{"message": {"content": ""}, "finish_reason": "stop"}]}),
+        ];
+
+        // Test each transient 200 glitch occurring during either the main probe or the logprobs probe.
+        for (glitch_idx, glitch) in glitch_bodies.iter().enumerate() {
+            for fail_on_logprobs in [false, true] {
+                let req_count = Arc::new(AtomicUsize::new(0));
+                let req_srv = req_count.clone();
+                let glitch = glitch.clone();
+                let ok_main = ok_main.clone();
+                let ok_lp = ok_lp.clone();
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let server = tokio::spawn(async move {
+                    while let Ok((mut stream, _)) = listener.accept().await {
+                        let n = req_srv.fetch_add(1, Ordering::SeqCst);
+                        let body = if !fail_on_logprobs {
+                            // Request 0: main probe glitches; Requests 1,2: healthy main + logprobs.
+                            match n {
+                                0 => glitch.to_string(),
+                                1 => ok_main.to_string(),
+                                _ => ok_lp.to_string(),
+                            }
+                        } else {
+                            // Request 0: healthy main; Request 1: logprobs glitches;
+                            // Requests 2,3: healthy main + logprobs.
+                            match n {
+                                0 | 2 => ok_main.to_string(),
+                                1 => glitch.to_string(),
+                                _ => ok_lp.to_string(),
+                            }
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        tokio::spawn(async move {
+                            let mut buf = [0u8; 8192];
+                            let _ = stream.read(&mut buf).await;
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        });
+                    }
+                });
+
+                let dir = tempfile::tempdir().unwrap();
+                let probes_file = dir.path().join("probes.jsonl");
+                let mut j = judge(Some("none"), true);
+                j.endpoint = format!("http://127.0.0.1:{port}");
+                j.model = format!("mock-{glitch_idx}-{fail_on_logprobs}");
+
+                // First run fails cleanly (not falsely accepted, not blaming missing logprobs).
+                struct CaptureReporter(std::sync::Mutex<Vec<String>>);
+                impl Reporter for CaptureReporter {
+                    fn line(&self, msg: &str) {
+                        self.0.lock().unwrap().push(msg.to_string());
+                    }
+                    fn raw(&self, text: &str) {
+                        self.0.lock().unwrap().push(text.to_string());
+                    }
+                }
+                let cap = CaptureReporter(std::sync::Mutex::new(Vec::new()));
+                let err = check_judges([&j], Some(&probes_file), &cap)
+                    .await
+                    .unwrap_err();
+                assert!(matches!(err, Error::Probe(_)), "glitch={glitch_idx}, lp={fail_on_logprobs}: {err:?}");
+                assert!(
+                    !err.to_string().contains("endpoint returns none"),
+                    "glitch={glitch_idx}, lp={fail_on_logprobs}: {err}"
+                );
+                assert!(
+                    err.to_string().contains("retried automatically"),
+                    "transient probe failure should note automatic retry: {err}"
+                );
+                let expected_snippet = match glitch_idx {
+                    0 => "Provider returned error",
+                    1 => "GPU overloaded",
+                    _ => "empty response",
+                };
+                let printed = cap.0.lock().unwrap().clone();
+                assert!(
+                    printed.iter().any(|l| l.contains(expected_snippet)),
+                    "expected '{expected_snippet}' in probe output, got: {printed:?}"
+                );
+
+                // Second run automatically re-probes and succeeds!
+                check_judges([&j], Some(&probes_file), &SilentReporter)
+                    .await
+                    .expect("second run must recover by re-probing");
+
+                // Third run reuses the cached passed probe.
+                let after_pass = req_count.load(Ordering::SeqCst);
+                check_judges([&j], Some(&probes_file), &SilentReporter)
+                    .await
+                    .unwrap();
+                assert_eq!(req_count.load(Ordering::SeqCst), after_pass);
+
+                server.abort();
+            }
+        }
+    }
+
+    #[test]
+    fn describe_probe_response_error_covers_non_2xx_and_unusable_200() {
+        assert_eq!(
+            describe_probe_response_error(401, &json!({"error": {"message": "No auth credentials found"}})).as_deref(),
+            Some(r#"{"message":"No auth credentials found"}"#)
+        );
+        assert_eq!(
+            describe_probe_response_error(503, &json!("Service Unavailable")).as_deref(),
+            Some("Service Unavailable")
+        );
+        assert_eq!(
+            describe_probe_response_error(
+                200,
+                &json!({"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]})
+            ),
+            None
+        );
+        assert!(
+            describe_probe_response_error(200, &json!({"error": {"message": "bad"}}))
+                .unwrap()
+                .contains("error in 200 response")
+        );
+        assert!(
+            describe_probe_response_error(200, &json!("<html>502</html>"))
+                .unwrap()
+                .contains("<html>502</html>")
+        );
     }
 }

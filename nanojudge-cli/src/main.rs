@@ -42,7 +42,19 @@ async fn main() {
         Commands::Benchmark(args) => benchmark::run_with(args, reporter, benchmark::print_report)
             .await
             .map(|_| ()),
-        Commands::Probe(args) => probe::run(args, reporter.as_ref()).await.map(|_| ()),
+        Commands::Probe(args) => probe::run(args, reporter.as_ref()).await.and_then(|results| {
+            let failed = results.iter().filter(|r| !r.problems.is_empty()).count();
+            if failed > 0 {
+                let msg = if results.len() == 1 {
+                    "judge failed the probe".to_string()
+                } else {
+                    format!("{failed} of {} judges failed the probe", results.len())
+                };
+                Err(nanojudge_cli::Error::Probe(msg))
+            } else {
+                Ok(())
+            }
+        }),
         Commands::Init => config::create_default_config().map(|path| {
             println!("Created config at {}", path.display());
             println!("Edit it to set your default endpoint, model, etc.");
