@@ -516,6 +516,7 @@ struct SeedContext<'a> {
     run_judge_ids: &'a [u64],
     run_logprobs_mode: bool,
     per_judge_verdict_temperatures: &'a HashMap<String, f64>,
+    keep_records: bool,
     verbose: bool,
 }
 
@@ -527,7 +528,7 @@ struct SeedContext<'a> {
 /// current run), and records the survivors so they inform pairing and scoring.
 /// Loaded edges are kept out of the judge balancer's ledger by design: this
 /// only ever touches the engine. Returns how many loaded judgements contributed
-/// at least one edge to this run, and their records.
+/// at least one edge to this run, and (when `keep_records` is true) their records.
 fn seed_prior_edges(
     engine: &mut RankingEngine,
     path: &Path,
@@ -540,11 +541,12 @@ fn seed_prior_edges(
         run_judge_ids,
         run_logprobs_mode,
         per_judge_verdict_temperatures,
+        keep_records,
         verbose,
     } = *ctx;
     let (mut edges, edge_judgements, _names, file_judge_ids, file_judge_display_names, _flag_keys,
          total_judgements, file_logprobs_mode, _temps, hash_keys, records) =
-        crate::score::load_edges(path, None, per_judge_verdict_temperatures, Some(lineup_size), reporter)?;
+        crate::score::load_edges(path, None, per_judge_verdict_temperatures, Some(lineup_size), keep_records, reporter)?;
 
     if edges.is_empty() {
         return Err(Error::Input(format!("No valid judgements found in {}", path.display())));
@@ -629,12 +631,16 @@ fn seed_prior_edges(
             edges.len()
         ));
     }
-    let contributing_records = records
-        .into_iter()
-        .enumerate()
-        .filter(|(i, _)| contributing.contains(i))
-        .map(|(_, record)| record)
-        .collect();
+    let contributing_records = if keep_records {
+        records
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| contributing.contains(i))
+            .map(|(_, record)| record)
+            .collect()
+    } else {
+        Vec::new()
+    };
     Ok((contributing.len(), contributing_records))
 }
 
@@ -878,16 +884,24 @@ async fn setup_run(
             .iter()
             .map(|j| (format!("{}@{}", j.model, j.endpoint), j.verdict_temperature))
             .collect();
+        let any_reusing = judges
+            .iter()
+            .any(|j| reuses_results(j, resolved.deliberation_enabled, lineup_size));
         let seed_ctx = SeedContext {
             text_hashes: &text_hashes,
             lineup_size,
             run_judge_ids: &judge_ids,
             run_logprobs_mode: logprobs_mode,
             per_judge_verdict_temperatures: &per_judge_verdict_temps,
+            keep_records: any_reusing,
             verbose: resolved.verbose,
         };
         let (loaded, records) = seed_prior_edges(&mut engine, load_path, &seed_ctx, reporter.as_ref())?;
-        let reuse = loaded_reuse_entries(records, &judges, resolved.deliberation_enabled, lineup_size, load_path)?;
+        let reuse = if any_reusing {
+            loaded_reuse_entries(records, &judges, resolved.deliberation_enabled, lineup_size, load_path)?
+        } else {
+            Vec::new()
+        };
         (Some(loaded), reuse)
     } else {
         (None, Vec::new())
@@ -2840,6 +2854,7 @@ mod tests {
             run_judge_ids: &[judge_id],
             run_logprobs_mode: true,
             per_judge_verdict_temperatures: &temps,
+            keep_records: false,
             verbose: false,
         };
         let (loaded, _) = seed_prior_edges(&mut engine, f.path(), &ctx, &SilentReporter).unwrap();
@@ -2873,6 +2888,7 @@ mod tests {
             run_judge_ids: &[judge_id],
             run_logprobs_mode: true,
             per_judge_verdict_temperatures: &temps,
+            keep_records: false,
             verbose: false,
         };
         let (loaded, _) = seed_prior_edges(&mut engine, f.path(), &ctx, &SilentReporter).unwrap();
@@ -2911,6 +2927,7 @@ mod tests {
             run_judge_ids: &[judge_id],
             run_logprobs_mode: true,
             per_judge_verdict_temperatures: &temps,
+            keep_records: false,
             verbose: false,
         };
         let (loaded, _) = seed_prior_edges(&mut engine, f.path(), &ctx, &SilentReporter).unwrap();
@@ -3224,6 +3241,7 @@ mod tests {
             run_judge_ids: &[judge_id],
             run_logprobs_mode: false,
             per_judge_verdict_temperatures: &temps,
+            keep_records: false,
             verbose: false,
         };
         let err = seed_prior_edges(&mut engine, f.path(), &ctx, &SilentReporter).unwrap_err();
