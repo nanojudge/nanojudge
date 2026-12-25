@@ -235,7 +235,7 @@ pub struct ConfigArgs {
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     pub save_reasoning_text: Option<bool>,
 
-    /// Output format for final results: "table" or "json". Default: table.
+    /// Output format for final results: "table" or "json". Default: table in a terminal, json when piped.
     #[arg(long, value_enum)]
     pub output_format: Option<OutputFormat>,
 
@@ -296,7 +296,7 @@ pub struct ScoreArgs {
     #[arg(long)]
     pub judge_verdict_temperature: Vec<String>,
 
-    /// Output format for final results: "table" or "json". Default: table.
+    /// Output format for final results: "table" or "json". Default: table in a terminal, json when piped.
     #[arg(long, value_enum)]
     pub output_format: Option<OutputFormat>,
 }

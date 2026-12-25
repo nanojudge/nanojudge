@@ -260,6 +260,7 @@ const DEFAULT_CONFIG_TEMPLATE: &str = "\
 # save_reasoning_text = false
 
 # Output format for final results: \"table\" or \"json\".
+# Default: table in a terminal, json when piped.
 # output_format = \"table\"
 
 # Show progress during execution.

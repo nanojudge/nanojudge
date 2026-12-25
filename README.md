@@ -121,7 +121,7 @@ Output with criterion "Which fruit is healthier?":
 
 The `95% CI` columns show the uncertainty in each fitted score given the comparisons collected so far from the judge panel (in top-heavy runs, the default, NanoJudge also uses this uncertainty internally to choose matchups).
 
-Add `--output-format json` for machine-readable output. Add `-v` for progress during execution.
+Add `--output-format json` for machine-readable output (also the default when stdout is piped or redirected). Add `-v` for progress during execution.
 
 ### Other commands
 
