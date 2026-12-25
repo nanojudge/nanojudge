@@ -520,6 +520,78 @@ struct SeedContext<'a> {
     verbose: bool,
 }
 
+struct PairJob {
+    id_a: i64,
+    id_b: i64,
+    criterion_idx: usize,
+    temperature: f64,
+}
+type PairOut = (
+    Result<(Arc<Judged<PairJudgementResult>>, bool), JudgementError>,
+    u64,
+    Option<String>,
+    u64,
+    usize,
+    std::time::Instant,
+);
+type PairReceiver = (tokio::sync::oneshot::Receiver<PairOut>, usize, i64, i64);
+
+struct LineupJob {
+    slot_ids: Vec<i64>,
+    criterion_idx: usize,
+    temperature: f64,
+}
+type LineupOut = (
+    Result<(Arc<Judged<LineupJudgementResult>>, bool), JudgementError>,
+    u64,
+    Option<String>,
+    u64,
+    usize,
+    std::time::Instant,
+);
+type LineupReceiver = (tokio::sync::oneshot::Receiver<LineupOut>, usize, Vec<i64>);
+
+/// Minimum heap bytes per judgement held simultaneously during one refit batch
+/// (pair/lineup list, judge/criterion assignments, precomputed temperatures,
+/// queue job+sender, and receiver), derived directly from the actual types.
+fn min_bytes_per_refit_entry(lineup_size: usize) -> usize {
+    use std::mem::size_of;
+    let common = 2 * size_of::<usize>() + size_of::<f64>();
+    if lineup_size == 2 {
+        common
+            + size_of::<(i64, i64)>()
+            + size_of::<(PairJob, tokio::sync::oneshot::Sender<PairOut>)>()
+            + size_of::<PairReceiver>()
+    } else {
+        common
+            + size_of::<Vec<i64>>()
+            + size_of::<(LineupJob, tokio::sync::oneshot::Sender<LineupOut>)>()
+            + size_of::<LineupReceiver>()
+            + lineup_size.saturating_mul(size_of::<i64>())
+    }
+}
+
+/// Fail cleanly at startup (before probing or creating save files) when a single
+/// refit batch is too large to allocate, avoiding `capacity overflow` panics.
+fn check_refit_batch_allocatable(batch: usize, lineup_size: usize) -> crate::Result<()> {
+    let per_entry = min_bytes_per_refit_entry(lineup_size);
+    let too_large = || {
+        Error::Config(format!(
+            "refit batch size ({batch} judgements) is too large to allocate; \
+             lower --judgements-per-refit or --judgements-per-item"
+        ))
+    };
+    let total_bytes = batch.checked_mul(per_entry).ok_or_else(too_large)?;
+    if total_bytes > isize::MAX as usize {
+        return Err(too_large());
+    }
+    let mut probe = Vec::<u8>::new();
+    probe.try_reserve_exact(total_bytes).map_err(|_| too_large())?;
+    std::hint::black_box(&probe);
+    drop(probe);
+    Ok(())
+}
+
 /// Load a previously saved judgements file and seed its edges into `engine`
 /// before any new judgements are collected. Enforces the load-time invariants
 /// (matching lineup size — via `load_edges` — plus matching logprobs mode and
@@ -753,6 +825,7 @@ async fn setup_run(
     let judgements_per_refit = resolved
         .judgements_per_refit
         .unwrap_or(default_judgements_per_refit);
+    check_refit_batch_allocatable(judgements_per_refit.min(budget), lineup_size)?;
 
     // Build JudgeInfo for the core engine
     let judge_ids: Vec<u64> = judges.iter().map(|j| j.judge_id).collect();
@@ -1634,25 +1707,9 @@ async fn run_pairwise_judgements(
             crate::llm::jittered_temperature(base, jitter, &mut jitter_rng)
         }).collect();
 
-        struct PairJob {
-            id_a: i64,
-            id_b: i64,
-            criterion_idx: usize,
-            temperature: f64,
-        }
-        type PairOut = (
-            Result<(Arc<Judged<PairJudgementResult>>, bool), JudgementError>,
-            u64,
-            Option<String>,
-            u64,
-            usize,
-            std::time::Instant,
-        );
-
         let mut judge_queues: Vec<std::collections::VecDeque<(PairJob, tokio::sync::oneshot::Sender<PairOut>)>> =
             (0..judges.len()).map(|_| std::collections::VecDeque::new()).collect();
-        let mut receivers: Vec<(tokio::sync::oneshot::Receiver<PairOut>, usize, i64, i64)> =
-            Vec::with_capacity(pairs.len());
+        let mut receivers: Vec<PairReceiver> = Vec::with_capacity(pairs.len());
 
         for (pair_idx, &(id_a, id_b)) in pairs.iter().enumerate() {
             let judge_idx = pair_assignments[pair_idx];
@@ -2172,24 +2229,9 @@ async fn run_lineup_judgements(
             crate::llm::jittered_temperature(base, jitter, &mut jitter_rng)
         }).collect();
 
-        struct LineupJob {
-            slot_ids: Vec<i64>,
-            criterion_idx: usize,
-            temperature: f64,
-        }
-        type LineupOut = (
-            Result<(Arc<Judged<LineupJudgementResult>>, bool), JudgementError>,
-            u64,
-            Option<String>,
-            u64,
-            usize,
-            std::time::Instant,
-        );
-
         let mut judge_queues: Vec<std::collections::VecDeque<(LineupJob, tokio::sync::oneshot::Sender<LineupOut>)>> =
             (0..judges.len()).map(|_| std::collections::VecDeque::new()).collect();
-        let mut receivers: Vec<(tokio::sync::oneshot::Receiver<LineupOut>, usize, Vec<i64>)> =
-            Vec::with_capacity(lineups.len());
+        let mut receivers: Vec<LineupReceiver> = Vec::with_capacity(lineups.len());
 
         for (lineup_idx, lineup) in lineups.into_iter().enumerate() {
             // Shuffle the lineup into random slot order so no item has a fixed
@@ -4375,6 +4417,89 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, Error::Config(_)), "{err:?}");
         assert!(err.to_string().contains("overflows the judgement budget"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn test_unallocatable_refit_batch_returns_config_error_without_side_effects() {
+        // Both judgements_per_item and judgements_per_refit are huge while the
+        // budget still fits in usize: must fail cleanly as Error::Config across
+        // uniform, top-heavy, and lineup modes before probing or creating save files.
+        let dir = tempfile::tempdir().unwrap();
+        let save_path = dir.path().join("judgements.jsonl");
+        let max_non_overflowing_two = usize::MAX / 2;
+
+        for (lineup_size, dist, batch) in [
+            (2, "uniform", max_non_overflowing_two),
+            (2, "top-heavy", 1_000_000_000_000),
+            (3, "uniform", usize::MAX / 3),
+        ] {
+            let items: Vec<Item> = (0..lineup_size).map(|i| Item::from(format!("Item{i}"))).collect();
+            let req = RankRequest {
+                items,
+                criteria: vec!["Best".into()],
+                config: config::NanojudgeConfig {
+                    logprobs: Some(false),
+                    deliberation_enabled: Some(false),
+                    lineup_size: Some(lineup_size),
+                    judgement_distribution: Some(dist.into()),
+                    judgements_per_item: Some(batch),
+                    judgements_per_refit: Some(batch),
+                    save_successful_judgements: Some(save_path.clone()),
+                    seed: Some(4),
+                    retries: Some(0),
+                    judge: Some(vec![config::JudgeConfig {
+                        endpoint: "http://127.0.0.1:1".into(),
+                        model: "local".into(),
+                        temperature: Some(0.0),
+                        reasoning_effort: Some("none".into()),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                },
+                skip_probe: true,
+                ..Default::default()
+            };
+
+            let err = run_request(req, Arc::new(AtomicBool::new(false)), Arc::new(SilentReporter))
+                .await
+                .unwrap_err();
+            assert!(matches!(err, Error::Config(_)), "lineup={lineup_size}, batch={batch}: {err:?}");
+            assert!(
+                err.to_string().contains("too large to allocate"),
+                "lineup={lineup_size}, batch={batch}: {err}"
+            );
+            assert!(!save_path.exists(), "save file must not be created when refit batch check fails");
+        }
+
+        // A huge judgements_per_refit with a small budget is capped to the budget
+        // by setup_run and passes startup cleanly.
+        let small_budget_req = RankRequest {
+            items: vec![Item::from("A"), Item::from("B")],
+            criteria: vec!["Best".into()],
+            config: config::NanojudgeConfig {
+                logprobs: Some(false),
+                deliberation_enabled: Some(false),
+                judgements_per_item: Some(1),
+                judgements_per_refit: Some(usize::MAX),
+                seed: Some(4),
+                retries: Some(0),
+                judge: Some(vec![config::JudgeConfig {
+                    endpoint: "http://127.0.0.1:1".into(),
+                    model: "local".into(),
+                    temperature: Some(0.0),
+                    reasoning_effort: Some("none".into()),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+            skip_probe: true,
+            ..Default::default()
+        };
+        assert!(
+            prepare_request(small_budget_req, Arc::new(SilentReporter)).await.is_ok(),
+            "huge judgements_per_refit capped by small budget must pass setup"
+        );
+        assert!(check_refit_batch_allocatable(100, 3).is_ok());
     }
 
     #[test]
