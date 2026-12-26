@@ -55,13 +55,28 @@ fn digit_to_index(c: char) -> Option<usize> {
     }
 }
 
-/// Concatenate all token strings and record each token's exclusive end byte
-/// offset, so any byte position in the combined text maps back to the token
-/// that contains it.
+/// Whether a token string is an EOS / chat-turn control token that inference
+/// servers (e.g. vLLM) strip from `message.content` but still emit at the tail
+/// of `logprobs.content`.
+fn is_trailing_special_token(tok: &str) -> bool {
+    (tok.starts_with("<|") && tok.ends_with("|>") && tok.len() >= 4)
+        || (tok.starts_with("<｜") && tok.ends_with("｜>") && tok.len() > "<｜｜>".len())
+        || matches!(tok, "</s>" | "<eos>" | "<end_of_turn>")
+}
+
+/// Concatenate all non-EOS token strings and record each token's exclusive end
+/// byte offset, so any byte position in the combined text maps back to the
+/// token that contains it. Trailing special/EOS tokens (e.g. `<|im_end|>`)
+/// are trimmed so they don't glue onto the final ranking line.
 fn tokens_with_ends(logprobs: &[LogprobContent]) -> (String, Vec<usize>) {
+    let mut end = logprobs.len();
+    while end > 0 && is_trailing_special_token(logprobs[end - 1].token.trim()) {
+        end -= 1;
+    }
+    let slice = &logprobs[..end];
     let mut text = String::new();
-    let mut token_ends = Vec::with_capacity(logprobs.len());
-    for lp in logprobs {
+    let mut token_ends = Vec::with_capacity(slice.len());
+    for lp in slice {
         text.push_str(&lp.token);
         token_ends.push(text.len());
     }
@@ -1591,5 +1606,80 @@ mod tests {
         assert!((p_second_higher.logprob_coverage - 0.80).abs() < 1e-9);
 
         assert!(parse_lineup(&make_lineup(0.95, 0.80), 3, 0.85).is_none());
+    }
+
+    #[test]
+    fn test_parse_lineup_strips_trailing_eos_special_tokens() {
+        // vLLM and similar servers strip EOS/stop tokens from `message.content`
+        // but keep them as the final token in `logprobs.content`.
+        for eos in [
+            "<|im_end|>",
+            "<|eot_id|>",
+            "<|endoftext|>",
+            "<end_of_turn>",
+            "</s>",
+            "<eos>",
+            "<｜end▁of▁sentence｜>",
+        ] {
+            let lp = vec![
+                plain("First place is Option"),
+                LogprobContent {
+                    token: " B".to_string(),
+                    top_logprobs: Some(vec![
+                        TopLogprob { token: " B".to_string(), logprob: (0.80_f64).ln() },
+                        TopLogprob { token: " C".to_string(), logprob: (0.15_f64).ln() },
+                        TopLogprob { token: " A".to_string(), logprob: (0.05_f64).ln() },
+                    ]),
+                },
+                plain("  \nSecond place is Option"),
+                LogprobContent {
+                    token: " C".to_string(),
+                    top_logprobs: Some(vec![
+                        TopLogprob { token: " C".to_string(), logprob: (0.90_f64).ln() },
+                        TopLogprob { token: " A".to_string(), logprob: (0.10_f64).ln() },
+                    ]),
+                },
+                plain("  \nThird place is Option"),
+                LogprobContent {
+                    token: " A".to_string(),
+                    top_logprobs: Some(vec![
+                        TopLogprob { token: " A".to_string(), logprob: (1.0_f64).ln() },
+                    ]),
+                },
+                plain(eos),
+            ];
+            let parsed = parse_lineup(&lp, 3, DEFAULT_MIN_LOGPROB_COVERAGE)
+                .unwrap_or_else(|| panic!("trailing EOS token {eos:?} must not break lineup parse"));
+            assert_verdict(&parsed, &[1, 2, 0], &[0.80, 0.90]);
+        }
+
+        // Ordinary trailing prose must still be rejected.
+        let bad_tail = vec![
+            plain("First place is Option"),
+            LogprobContent {
+                token: " B".to_string(),
+                top_logprobs: Some(vec![
+                    TopLogprob { token: " B".to_string(), logprob: (0.80_f64).ln() },
+                    TopLogprob { token: " C".to_string(), logprob: (0.20_f64).ln() },
+                ]),
+            },
+            plain("\nSecond place is Option"),
+            LogprobContent {
+                token: " C".to_string(),
+                top_logprobs: Some(vec![
+                    TopLogprob { token: " C".to_string(), logprob: (0.90_f64).ln() },
+                    TopLogprob { token: " A".to_string(), logprob: (0.10_f64).ln() },
+                ]),
+            },
+            plain("\nThird place is Option"),
+            LogprobContent {
+                token: " A".to_string(),
+                top_logprobs: Some(vec![
+                    TopLogprob { token: " A".to_string(), logprob: (1.0_f64).ln() },
+                ]),
+            },
+            plain(" extra prose"),
+        ];
+        assert!(parse_lineup(&bad_tail, 3, DEFAULT_MIN_LOGPROB_COVERAGE).is_none());
     }
 }
