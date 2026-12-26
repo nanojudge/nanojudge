@@ -1,8 +1,8 @@
 use nanojudge_core::{
-    Edge, EngineConfig, JudgeInfo, RankingEngine, ScoringOptions,
-    JudgementDistribution, calculate_budget,
-    judgements_needed_for_every_item_to_appear_once, run_scoring, item_hash, judge_hash, prompt_hash,
-    lineup_verdict_to_edges, LineupVerdict,
+    calculate_budget, criterion_hash, item_hash, judge_hash,
+    judgements_needed_for_every_item_to_appear_once, lineup_verdict_to_edges, prompt_hash,
+    run_scoring, Edge, EngineConfig, JudgeInfo, JudgementDistribution, JudgementSlot,
+    LineupVerdict, RankingEngine, ScoringOptions,
 };
 use nanojudge_core::seed;
 use rand::seq::SliceRandom;
@@ -470,12 +470,11 @@ fn normalize_judge_weights(weights: &[f64]) -> Vec<f64> {
 /// `cumulative_total * weight`, minus what they have already been assigned. This
 /// ensures even distribution over time rather than independent per-refit allocation.
 /// Updates `cumulative_assigned` in place.
-fn assign_judgements_to_judges(
+fn compute_judge_counts(
     judgements_before_refit: usize,
     normalized_weights: &[f64],
     cumulative_assigned: &mut [usize],
     cumulative_total: usize,
-    rng: &mut impl rand::Rng,
 ) -> Vec<usize> {
     let num_judges = normalized_weights.len();
 
@@ -500,6 +499,23 @@ fn assign_judgements_to_judges(
     for (i, &count) in counts.iter().enumerate() {
         cumulative_assigned[i] += count;
     }
+
+    counts
+}
+
+fn assign_judgements_to_judges(
+    judgements_before_refit: usize,
+    normalized_weights: &[f64],
+    cumulative_assigned: &mut [usize],
+    cumulative_total: usize,
+    rng: &mut impl rand::Rng,
+) -> Vec<usize> {
+    let counts = compute_judge_counts(
+        judgements_before_refit,
+        normalized_weights,
+        cumulative_assigned,
+        cumulative_total,
+    );
 
     let mut assignments: Vec<usize> = Vec::with_capacity(judgements_before_refit);
     for (judge_idx, &count) in counts.iter().enumerate() {
@@ -662,6 +678,8 @@ fn seed_prior_edges(
     let mut seeded: Vec<Edge> = Vec::with_capacity(edges.len());
     let mut covered: std::collections::HashSet<i64> = std::collections::HashSet::new();
     let mut contributing: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+    let mut lineup_slots: std::collections::BTreeMap<usize, (JudgementSlot, Vec<Option<i64>>)> =
+        std::collections::BTreeMap::new();
     let mut skipped = 0usize;
     for (edge, &judgement) in edges.iter_mut().zip(&edge_judgements) {
         let h1 = hash_keys[edge.item1 as usize].as_str();
@@ -673,6 +691,25 @@ fn seed_prior_edges(
                 covered.insert(i1);
                 covered.insert(i2);
                 contributing.insert(judgement);
+                if lineup_size >= 3 {
+                    let (_, slots) = lineup_slots
+                        .entry(judgement)
+                        .or_insert_with(|| {
+                            (
+                                JudgementSlot {
+                                    judge_id: edge.judge_id,
+                                    criterion_id: edge.criterion_id,
+                                },
+                                vec![None; lineup_size],
+                            )
+                        });
+                    if (edge.slot1 as usize) < lineup_size {
+                        slots[edge.slot1 as usize] = Some(i1);
+                    }
+                    if (edge.slot2 as usize) < lineup_size {
+                        slots[edge.slot2 as usize] = Some(i2);
+                    }
+                }
                 seeded.push(*edge);
             }
             _ => skipped += 1,
@@ -688,6 +725,12 @@ fn seed_prior_edges(
     }
 
     engine.record_edges(&seeded);
+    for (_, (slot, slots)) in lineup_slots {
+        if slots.iter().all(|s| s.is_some()) {
+            let full_lineup: Vec<i64> = slots.into_iter().map(Option::unwrap).collect();
+            engine.record_lineup(&full_lineup, slot);
+        }
+    }
 
     if verbose {
         reporter.line(&format!(
@@ -943,7 +986,6 @@ async fn setup_run(
         matchmaking_sharpness: resolved.matchmaking_sharpness,
         min_uniform_edges: resolved.min_uniform_edges,
         regularization_strength: resolved.regularization_strength,
-        selection_coverage: resolved.selection_coverage,
         seed: resolved.seed,
     };
     let mut engine = RankingEngine::new(&item_ids, engine_config);
@@ -1022,7 +1064,6 @@ async fn setup_run(
         selection_sharpness,
         selection_top_k: resolved.selection_top_k,
         selection_cutoff: resolved.selection_cutoff,
-        selection_coverage: resolved.selection_coverage,
         selection_draws: resolved.selection_draws,
         selection_seed: 0,
         regularization_strength: resolved.regularization_strength,
@@ -1097,13 +1138,14 @@ fn prime_from_seed(
     let mut early_stop = false;
     if matches!(resolved.judgement_distribution, JudgementDistribution::TopHeavy) {
         // Seeding can already push every item past `min_uniform_edges`, so the
-        // first selection pass would be top-heavy and need `selection_weights` —
-        // normally produced by the first refit's interim scoring, which runs
-        // only after the first `generate_pairs`/`generate_lineups`. Compute them
-        // now. And if `stop_confidence` is set and the seed already meets it,
-        // stop before collecting anything: the loaded data is already
-        // conclusive, so the run scores it and prints the ranking with no new
-        // comparisons (this is the deliberate zero-new case, not a failure).
+        // first selection pass would be top-heavy and need posterior summaries
+        // and top-heavy context — normally produced by the first refit's
+        // interim scoring, which runs only after the first
+        // `generate_pairs`/`generate_lineups`. Compute them now. And if
+        // `stop_confidence` is set and the seed already meets it, stop before
+        // collecting anything: the loaded data is already conclusive, so the
+        // run scores it and prints the ranking with no new comparisons (this is
+        // the deliberate zero-new case, not a failure).
         let scoring_options = with_fresh_selection_seed(engine, scoring_options);
         let primed = run_scoring(
             item_ids,
@@ -1111,7 +1153,7 @@ fn prime_from_seed(
             &scoring_options,
             judge_info,
         );
-        engine.set_current_posterior(&primed.item_means, &primed.item_stds);
+        engine.update_from_scoring(&primed, &scoring_options);
         if let Some(c) = resolved.stop_confidence {
             let log_conf = primed.partition_log_confidence
                 .expect("top-heavy interim scoring always computes selection ratios");
@@ -1125,7 +1167,6 @@ fn prime_from_seed(
                 early_stop = true;
             }
         }
-        engine.selection_weights = primed.selection_weights;
     } else {
         // Uniform mode uses `current_ratings` for info-gain matchmaking but
         // needs no `selection_weights`. A cheap MLE fit over the seed is enough
@@ -1188,7 +1229,7 @@ fn refit_interim_scoring(
         interim_rankings.push((shown_judgements, ranked_names));
     }
     if top_heavy {
-        engine.set_current_posterior(&interim.item_means, &interim.item_stds);
+        engine.update_from_scoring(&interim, &scoring_options);
         if let Some(c) = resolved.stop_confidence {
             let log_conf = interim.partition_log_confidence
                 .expect("top-heavy interim scoring always computes selection ratios");
@@ -1201,7 +1242,6 @@ fn refit_interim_scoring(
                 early_stop = true;
             }
         }
-        engine.selection_weights = interim.selection_weights;
     } else {
         engine.update_current_ratings();
     }
@@ -1329,7 +1369,6 @@ fn finish_run(
             selection_sharpness: None,
             selection_top_k: resolved.selection_top_k,
             selection_cutoff: resolved.selection_cutoff,
-            selection_coverage: resolved.selection_coverage,
             selection_draws: resolved.selection_draws,
             selection_seed: 0,
             regularization_strength: resolved.regularization_strength,
@@ -1635,6 +1674,7 @@ async fn run_pairwise_judgements(
     let save_response_text = resolved.save_response_text;
     let save_reasoning_text = resolved.save_reasoning_text;
     let deliberation_length = Arc::new(resolved.deliberation_length.clone());
+    let criterion_ids: Vec<u64> = criteria.iter().map(|c| criterion_hash(c)).collect();
     let criteria = Arc::new(criteria);
     let max_retries = resolved.retries;
     let has_failures_file = failures_file.is_some();
@@ -1679,26 +1719,32 @@ async fn run_pairwise_judgements(
             ));
         }
 
-        let pairs = engine.generate_pairs(judgements_before_refit);
-        let collection_start = std::time::Instant::now();
-
-        cumulative_total_pairs += pairs.len();
+        cumulative_total_pairs += judgements_before_refit;
         let pair_assignments = assign_judgements_to_judges(
-            pairs.len(),
+            judgements_before_refit,
             &normalized_weights,
             &mut cumulative_judge_pairs,
             cumulative_total_pairs,
             &mut judge_assign_rng,
         );
-
         let criterion_weights: Vec<f64> = vec![1.0 / criteria.len() as f64; criteria.len()];
         let criterion_assignments = assign_judgements_to_judges(
-            pairs.len(),
+            judgements_before_refit,
             &criterion_weights,
             &mut cumulative_criterion_pairs,
             cumulative_total_pairs,
             &mut judge_assign_rng,
         );
+        let slots: Vec<JudgementSlot> = pair_assignments
+            .iter()
+            .zip(&criterion_assignments)
+            .map(|(&j, &c)| JudgementSlot {
+                judge_id: judge_ids[j],
+                criterion_id: criterion_ids[c],
+            })
+            .collect();
+        let pairs = engine.generate_pairs_for_slots(&slots);
+        let collection_start = std::time::Instant::now();
 
         let precomputed_temperatures: Vec<f64> = pairs.iter().enumerate().map(|(pair_idx, _)| {
             let judge_idx = pair_assignments[pair_idx];
@@ -1839,6 +1885,7 @@ async fn run_pairwise_judgements(
         }
 
         let mut refit_results: Vec<Edge> = Vec::new();
+        let mut refit_failed_pairs: Vec<((i64, i64), JudgementSlot)> = Vec::new();
         let mut refit_failed_requests: usize = 0;
         let mut refit_failed_parse: usize = 0;
         let mut refit_first_error: Option<String> = None;
@@ -1947,12 +1994,16 @@ async fn run_pairwise_judgements(
 
                         // The raw distribution is what went to the JSONL above;
                         // the tempered one is what the scoring engine sees.
-                        refit_results.push(Edge::new(
-                            id1,
-                            id2,
-                            temper_verdict(category_probs, judge_verdict_temperatures[judge_idx]),
-                            assigned_judge_id,
-                        ));
+                        let criterion_id = criterion_ids[criterion_assignments[pair_result_idx]];
+                        refit_results.push(
+                            Edge::new(
+                                id1,
+                                id2,
+                                temper_verdict(category_probs, judge_verdict_temperatures[judge_idx]),
+                                assigned_judge_id,
+                            )
+                            .with_criterion(criterion_id),
+                        );
                     } else {
                         failed_parse += 1;
                         refit_failed_parse += 1;
@@ -2000,18 +2051,32 @@ async fn run_pairwise_judgements(
                                 ));
                             }
                         }
+                        refit_failed_pairs.push((
+                            (id1, id2),
+                            JudgementSlot {
+                                judge_id: assigned_judge_id,
+                                criterion_id: criterion_ids[criterion_assignments[pair_result_idx]],
+                            },
+                        ));
                     }
                 }
                 Ok((Err(JudgementError::Fatal(msg)), ..)) => {
                     return Err(Error::Endpoint(msg));
                 }
-                Ok((Err(JudgementError::Failed(e)), _hash, _saved_prompt, _judge_id, judge_idx, finished_at)) => {
+                Ok((Err(JudgementError::Failed(e)), _hash, _saved_prompt, assigned_judge_id, judge_idx, finished_at)) => {
                     let entry = &mut judge_last_finish[judge_idx];
                     if entry.is_none() || finished_at > entry.unwrap() {
                         *entry = Some(finished_at);
                     }
                     failed_requests += 1;
                     refit_failed_requests += 1;
+                    refit_failed_pairs.push((
+                        (id1, id2),
+                        JudgementSlot {
+                            judge_id: assigned_judge_id,
+                            criterion_id: criterion_ids[criterion_assignments[pair_result_idx]],
+                        },
+                    ));
                     if refit_first_error.is_none() || first_request_error.is_none() {
                         let formatted = format!("[{}] {e}", judge_display_names[judge_idx]);
                         if refit_first_error.is_none() {
@@ -2058,6 +2123,9 @@ async fn run_pairwise_judgements(
             total_judgements += refit_results.len();
             judgements_done += pairs.len() - aborted;
             engine.record_edges(&refit_results);
+            for &((a, b), jid) in &refit_failed_pairs {
+                engine.record_failed_judgement(&[a, b], jid);
+            }
             break;
         }
 
@@ -2094,6 +2162,9 @@ async fn run_pairwise_judgements(
         }
 
         engine.record_edges(&refit_results);
+        for &((a, b), jid) in &refit_failed_pairs {
+            engine.record_failed_judgement(&[a, b], jid);
+        }
 
         early_stop = refit_interim_scoring(
             &mut engine, &item_ids, &interim_scoring_options, &judge_info, &resolved,
@@ -2160,6 +2231,7 @@ async fn run_lineup_judgements(
     let save_response_text = resolved.save_response_text;
     let save_reasoning_text = resolved.save_reasoning_text;
     let deliberation_length = Arc::new(resolved.deliberation_length.clone());
+    let criterion_ids: Vec<u64> = criteria.iter().map(|c| criterion_hash(c)).collect();
     let criteria = Arc::new(criteria);
     let max_retries = resolved.retries;
     let has_failures_file = failures_file.is_some();
@@ -2207,20 +2279,38 @@ async fn run_lineup_judgements(
             ));
         }
 
-        let lineups = engine.generate_lineups(judgements_before_refit, lineup_size);
-        let lineups_count = lineups.len();
-        let collection_start = std::time::Instant::now();
-
-        cumulative_total_pairs += lineups_count;
+        let effective_dist = engine.effective_distribution();
+        cumulative_total_pairs += judgements_before_refit;
         let judge_assignments = assign_judgements_to_judges(
-            lineups_count, &normalized_weights, &mut cumulative_judge_pairs,
+            judgements_before_refit, &normalized_weights, &mut cumulative_judge_pairs,
             cumulative_total_pairs, &mut judge_assign_rng,
         );
         let criterion_weights: Vec<f64> = vec![1.0 / criteria.len() as f64; criteria.len()];
         let criterion_assignments = assign_judgements_to_judges(
-            lineups_count, &criterion_weights, &mut cumulative_criterion_pairs,
+            judgements_before_refit, &criterion_weights, &mut cumulative_criterion_pairs,
             cumulative_total_pairs, &mut judge_assign_rng,
         );
+        let slots: Vec<JudgementSlot> = judge_assignments
+            .iter()
+            .zip(&criterion_assignments)
+            .map(|(&j, &c)| JudgementSlot {
+                judge_id: judge_ids[j],
+                criterion_id: criterion_ids[c],
+            })
+            .collect();
+        let mut lineups = engine.generate_lineups_for_slots(&slots, lineup_size);
+        let lineups_count = lineups.len();
+        let collection_start = std::time::Instant::now();
+
+        // Uniform lineups arrive in rating/window order, so shuffle into random
+        // presentation slots (A/B/C/...). Top-heavy D-opt lineups already arrive
+        // in slot-balanced, per-slot repeat-avoiding presentation order and are
+        // kept verbatim.
+        if matches!(effective_dist, JudgementDistribution::Uniform) {
+            for lineup in &mut lineups {
+                lineup.shuffle(&mut slot_rng);
+            }
+        }
 
         let precomputed_temperatures: Vec<f64> = (0..lineups_count).map(|idx| {
             let judge_idx = judge_assignments[idx];
@@ -2233,12 +2323,7 @@ async fn run_lineup_judgements(
             (0..judges.len()).map(|_| std::collections::VecDeque::new()).collect();
         let mut receivers: Vec<LineupReceiver> = Vec::with_capacity(lineups.len());
 
-        for (lineup_idx, lineup) in lineups.into_iter().enumerate() {
-            // Shuffle the lineup into random slot order so no item has a fixed
-            // presentation position (every permutation equally likely).
-            // The verdict indexes options A/B/C/... in this slot order.
-            let mut slot_ids = lineup;
-            slot_ids.shuffle(&mut slot_rng);
+        for (lineup_idx, slot_ids) in lineups.into_iter().enumerate() {
             let judge_idx = judge_assignments[lineup_idx];
             let (tx, rx) = tokio::sync::oneshot::channel();
             judge_queues[judge_idx].push_back((
@@ -2356,6 +2441,8 @@ async fn run_lineup_judgements(
         }
 
         let mut refit_results: Vec<Edge> = Vec::new();
+        let mut refit_lineups: Vec<(Vec<i64>, JudgementSlot)> = Vec::new();
+        let mut refit_failed_lineups: Vec<(Vec<i64>, JudgementSlot)> = Vec::new();
         let mut calls_before_refit: usize = 0;
         let mut refit_failed_requests: usize = 0;
         let mut refit_failed_parse: usize = 0;
@@ -2471,12 +2558,20 @@ async fn run_lineup_judgements(
                         }
 
                         // Decomposed edges for engine and scoring.
+                        let slot = JudgementSlot {
+                            judge_id: assigned_judge_id,
+                            criterion_id: criterion_ids[criterion_assignments[lineup_result_idx]],
+                        };
                         let mut edges = lineup_verdict_to_edges(
                             &slot_ids,
                             verdict,
                             assigned_judge_id,
                         );
+                        for e in &mut edges {
+                            e.criterion_id = slot.criterion_id;
+                        }
                         temper_edges_in_place(&mut edges, judge_verdict_temperatures[judge_idx]);
+                        refit_lineups.push((slot_ids, slot));
                         refit_results.extend(edges);
                     } else {
                         failed_parse += 1;
@@ -2533,18 +2628,32 @@ async fn run_lineup_judgements(
                                 ));
                             }
                         }
+                        refit_failed_lineups.push((
+                            slot_ids,
+                            JudgementSlot {
+                                judge_id: assigned_judge_id,
+                                criterion_id: criterion_ids[criterion_assignments[lineup_result_idx]],
+                            },
+                        ));
                     }
                 }
                 Ok((Err(JudgementError::Fatal(msg)), ..)) => {
                     return Err(Error::Endpoint(msg));
                 }
-                Ok((Err(JudgementError::Failed(e)), _hash, _saved_prompt, _judge_id, judge_idx, finished_at)) => {
+                Ok((Err(JudgementError::Failed(e)), _hash, _saved_prompt, assigned_judge_id, judge_idx, finished_at)) => {
                     let entry = &mut judge_last_finish[judge_idx];
                     if entry.is_none() || finished_at > entry.unwrap() {
                         *entry = Some(finished_at);
                     }
                     failed_requests += 1;
                     refit_failed_requests += 1;
+                    refit_failed_lineups.push((
+                        slot_ids,
+                        JudgementSlot {
+                            judge_id: assigned_judge_id,
+                            criterion_id: criterion_ids[criterion_assignments[lineup_result_idx]],
+                        },
+                    ));
                     if refit_first_error.is_none() || first_request_error.is_none() {
                         let formatted = format!("[{}] {e}", judge_display_names[judge_idx]);
                         if refit_first_error.is_none() {
@@ -2590,6 +2699,12 @@ async fn run_lineup_judgements(
             total_judgements += calls_before_refit;
             judgements_done += lineups_count - aborted;
             engine.record_edges(&refit_results);
+            for (lineup, jid) in &refit_lineups {
+                engine.record_lineup(lineup, *jid);
+            }
+            for (lineup, jid) in &refit_failed_lineups {
+                engine.record_failed_judgement(lineup, *jid);
+            }
             break;
         }
 
@@ -2623,6 +2738,12 @@ async fn run_lineup_judgements(
         }
 
         engine.record_edges(&refit_results);
+        for (lineup, jid) in &refit_lineups {
+            engine.record_lineup(lineup, *jid);
+        }
+        for (lineup, jid) in &refit_failed_lineups {
+            engine.record_failed_judgement(lineup, *jid);
+        }
 
         early_stop = refit_interim_scoring(
             &mut engine, &item_ids, &interim_scoring_options, &judge_info, resolved,
@@ -2873,7 +2994,6 @@ mod tests {
             matchmaking_sharpness: 1.0,
             min_uniform_edges: 1,
             regularization_strength: 0.1,
-            selection_coverage: 1.0,
             seed: Some(0),
         })
     }
@@ -2976,6 +3096,10 @@ mod tests {
 
         assert_eq!(loaded, 2);
         assert_eq!(engine.completed_edges.len(), 4);
+        assert_eq!(
+            engine.completed_lineups(),
+            vec![(vec![0, 1, 2], JudgementSlot { judge_id, criterion_id: 0 })]
+        );
     }
 
     use std::sync::atomic::AtomicUsize;
@@ -4926,6 +5050,392 @@ mod tests {
         assert!(
             lines3.iter().any(|l| l.contains("First request error:") && l.contains("Provider returned error")),
             "{lines3:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_top_heavy_skips_persistently_failing_prompts_and_ignores_weight_zero_judge() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // Spawn a mock judge that logs every received prompt body and always
+        // returns an unparseable reply for ~10% of distinct prompts (chosen
+        // deterministically from the prompt hash) while answering the rest.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen_prompts: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_srv = seen_prompts.clone();
+        let req_count = Arc::new(AtomicUsize::new(0));
+        let req_srv = req_count.clone();
+        let server = tokio::spawn(async move {
+            let ok_body = r#"{"choices":[{"message":{"content":"Verdict: Option 1"},"finish_reason":"stop"}]}"#;
+            let bad_body = r#"{"choices":[{"message":{"content":"I cannot decide."},"finish_reason":"stop"}]}"#;
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let seen_srv = seen_srv.clone();
+                let req_srv = req_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        let n = stream.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let headers = String::from_utf8_lossy(&buf[..pos]);
+                            let content_len: usize = headers
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse().ok())?
+                                })
+                                .unwrap_or(0);
+                            while buf.len() < pos + 4 + content_len {
+                                let m = stream.read(&mut tmp).await.unwrap_or(0);
+                                if m == 0 {
+                                    break;
+                                }
+                                buf.extend_from_slice(&tmp[..m]);
+                            }
+                            let body_str =
+                                String::from_utf8_lossy(&buf[pos + 4..pos + 4 + content_len])
+                                    .to_string();
+                            let h = nanojudge_core::prompt_hash(&body_str);
+                            let idx = req_srv.fetch_add(1, Ordering::SeqCst);
+                            seen_srv.lock().unwrap().push(body_str);
+                            // Let the 20-pair uniform cold-start complete cleanly, then
+                            // persistently fail ~20% of prompts by prompt hash.
+                            let body = if idx >= 20 && h.is_multiple_of(5) { bad_body } else { ok_body };
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        // Configure 1 active judge (weight 1.0) + 1 retired weight-0 judge.
+        // Without both fixes:
+        // 1. Persistently failing prompts (h % 5 == 0) would be retried on every refit.
+        // 2. The weight-0 judge would inflate the repeat cap to 2, causing the
+        //    active judge to repeat identical prompts on every refit.
+        let items: Vec<Item> = (0..20).map(|i| Item::from(format!("Item{i:02}"))).collect();
+        let req = RankRequest {
+            items,
+            criteria: vec!["Best".into()],
+            config: config::NanojudgeConfig {
+                logprobs: Some(false),
+                deliberation_enabled: Some(false),
+                judgement_distribution: Some("top-heavy".into()),
+                selection_top_k: Some(3),
+                judgements_per_item: Some(10),
+                judgements_per_refit: Some(10),
+                min_uniform_edges: Some(2),
+                retries: Some(0),
+                seed: Some(7),
+                judge: Some(vec![
+                    config::JudgeConfig {
+                        endpoint: format!("http://127.0.0.1:{port}"),
+                        model: "active".into(),
+                        weight: Some(1.0),
+                        temperature: Some(0.0),
+                        max_tokens: Some(64),
+                        concurrency: Some(4),
+                        ..Default::default()
+                    },
+                    config::JudgeConfig {
+                        endpoint: "http://127.0.0.1:1".into(),
+                        model: "retired".into(),
+                        weight: Some(0.0),
+                        temperature: Some(0.0),
+                        max_tokens: Some(64),
+                        ..Default::default()
+                    },
+                ]),
+                ..Default::default()
+            },
+            skip_probe: true,
+            ..Default::default()
+        };
+        let out = run_request(req, Arc::new(AtomicBool::new(false)), Arc::new(SilentReporter))
+            .await
+            .unwrap();
+        server.abort();
+        assert!(out.total_judgements > 0);
+
+        // Skip the uniform cold-start stage (first 20 pairs = 2 edges/item);
+        // every top-heavy prompt sent to the single active judge must be unique
+        // (zero repeats of either succeeded or persistently failing prompts).
+        let prompts = seen_prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 100);
+        let top_heavy_prompts = &prompts[20..];
+        let unique_top_heavy: std::collections::HashSet<&String> =
+            top_heavy_prompts.iter().collect();
+        assert_eq!(
+            unique_top_heavy.len(),
+            top_heavy_prompts.len(),
+            "top-heavy stage must not repeat succeeded or failing prompts with a weight-0 judge present"
+        );
+        // Confirm the test actually exercised persistent failures during top-heavy.
+        assert!(out.total_judgements < 100, "expected some top-heavy prompts to fail");
+    }
+
+    #[tokio::test]
+    async fn test_top_heavy_uneven_judge_weights_have_zero_per_judge_repeats_pairs_and_lineups() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // Reproduces the 90/10 uneven-weight multi-judge scenario for both
+        // pairs (lineup_size=2) and 3-way lineups (lineup_size=3): neither the
+        // heavy judge (90%) nor the light judge (10%) may ever receive a repeat
+        // prompt during the top-heavy stage.
+        for lineup_size in [2usize, 3usize] {
+            let spawn_recorder = |ok_body: &'static str| async move {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let prompts: Arc<std::sync::Mutex<Vec<String>>> =
+                    Arc::new(std::sync::Mutex::new(Vec::new()));
+                let prompts_srv = prompts.clone();
+                let server = tokio::spawn(async move {
+                    while let Ok((mut stream, _)) = listener.accept().await {
+                        let prompts_srv = prompts_srv.clone();
+                        tokio::spawn(async move {
+                            let mut buf = Vec::new();
+                            let mut tmp = [0u8; 4096];
+                            loop {
+                                let n = stream.read(&mut tmp).await.unwrap_or(0);
+                                if n == 0 {
+                                    break;
+                                }
+                                buf.extend_from_slice(&tmp[..n]);
+                                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    let headers = String::from_utf8_lossy(&buf[..pos]);
+                                    let content_len: usize = headers
+                                        .lines()
+                                        .find_map(|l| {
+                                            let (k, v) = l.split_once(':')?;
+                                            k.eq_ignore_ascii_case("content-length")
+                                                .then(|| v.trim().parse().ok())?
+                                        })
+                                        .unwrap_or(0);
+                                    while buf.len() < pos + 4 + content_len {
+                                        let m = stream.read(&mut tmp).await.unwrap_or(0);
+                                        if m == 0 {
+                                            break;
+                                        }
+                                        buf.extend_from_slice(&tmp[..m]);
+                                    }
+                                    let body_str = String::from_utf8_lossy(
+                                        &buf[pos + 4..pos + 4 + content_len],
+                                    )
+                                    .to_string();
+                                    prompts_srv.lock().unwrap().push(body_str);
+                                    let resp = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                        ok_body.len(),
+                                        ok_body
+                                    );
+                                    let _ = stream.write_all(resp.as_bytes()).await;
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                });
+                (port, prompts, server)
+            };
+
+            let ok_body = if lineup_size == 2 {
+                r#"{"choices":[{"message":{"content":"Verdict: Option 1"},"finish_reason":"stop"}]}"#
+            } else {
+                r#"{"choices":[{"message":{"content":"First place is Option A\nSecond place is Option B\nThird place is Option C"},"finish_reason":"stop"}]}"#
+            };
+            let (port_heavy, prompts_heavy, srv_heavy) = spawn_recorder(ok_body).await;
+            let (port_light, prompts_light, srv_light) = spawn_recorder(ok_body).await;
+
+            // 30 items, 200 judgements (10 refits of 20) with 90/10 judge weights.
+            let items: Vec<Item> = (0..30).map(|i| Item::from(format!("Item{i:02}"))).collect();
+            let req = RankRequest {
+                items,
+                criteria: vec!["Best".into()],
+                config: config::NanojudgeConfig {
+                    logprobs: Some(false),
+                    deliberation_enabled: Some(false),
+                    judgement_distribution: Some("top-heavy".into()),
+                    lineup_size: Some(lineup_size),
+                    selection_top_k: Some(5),
+                    judgements_per_item: Some(10),
+                    judgements_per_refit: Some(20),
+                    min_uniform_edges: Some(2),
+                    retries: Some(0),
+                    seed: Some(19),
+                    judge: Some(vec![
+                        config::JudgeConfig {
+                            endpoint: format!("http://127.0.0.1:{port_heavy}"),
+                            model: "heavy".into(),
+                            weight: Some(0.9),
+                            temperature: Some(0.0),
+                            max_tokens: Some(64),
+                            concurrency: Some(4),
+                            ..Default::default()
+                        },
+                        config::JudgeConfig {
+                            endpoint: format!("http://127.0.0.1:{port_light}"),
+                            model: "light".into(),
+                            weight: Some(0.1),
+                            temperature: Some(0.0),
+                            max_tokens: Some(64),
+                            concurrency: Some(4),
+                            ..Default::default()
+                        },
+                    ]),
+                    ..Default::default()
+                },
+                skip_probe: true,
+                ..Default::default()
+            };
+            let out = run_request(req, Arc::new(AtomicBool::new(false)), Arc::new(SilentReporter))
+                .await
+                .unwrap();
+            srv_heavy.abort();
+            srv_light.abort();
+            assert!(out.total_judgements > 0);
+
+            // Check that EVERY prompt sent to the heavy judge and EVERY prompt
+            // sent to the light judge is unique (0% per-judge repeats).
+            let heavy = prompts_heavy.lock().unwrap();
+            let light = prompts_light.lock().unwrap();
+            assert!(heavy.len() > light.len() * 5, "lineup_size={lineup_size}: expected ~90/10 split");
+            let uniq_heavy: std::collections::HashSet<&String> = heavy.iter().collect();
+            let uniq_light: std::collections::HashSet<&String> = light.iter().collect();
+            assert_eq!(
+                uniq_heavy.len(),
+                heavy.len(),
+                "lineup_size={lineup_size}: heavy judge repeated {} prompts",
+                heavy.len() - uniq_heavy.len()
+            );
+            assert_eq!(
+                uniq_light.len(),
+                light.len(),
+                "lineup_size={lineup_size}: light judge repeated {} prompts",
+                light.len() - uniq_light.len()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_top_heavy_multi_criterion_allows_once_per_criterion_with_zero_prompt_repeats() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1 judge, 3 criteria phrasings, 4 items (only 12 ordered pairs total,
+        // so 36 distinct (criterion, ordered pair) prompts). A budget of 36
+        // judgements (after 4-pair cold start -> 32 top-heavy) must produce
+        // zero duplicate prompts AND ask the same ordered pair across multiple
+        // criterion phrasings rather than starving criteria 2 and 3.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let prompts: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let prompts_srv = prompts.clone();
+        let server = tokio::spawn(async move {
+            let ok_body = r#"{"choices":[{"message":{"content":"Verdict: Option 1"},"finish_reason":"stop"}]}"#;
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let prompts_srv = prompts_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        let n = stream.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let headers = String::from_utf8_lossy(&buf[..pos]);
+                            let content_len: usize = headers
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse().ok())?
+                                })
+                                .unwrap_or(0);
+                            while buf.len() < pos + 4 + content_len {
+                                let m = stream.read(&mut tmp).await.unwrap_or(0);
+                                if m == 0 {
+                                    break;
+                                }
+                                buf.extend_from_slice(&tmp[..m]);
+                            }
+                            let body_str =
+                                String::from_utf8_lossy(&buf[pos + 4..pos + 4 + content_len])
+                                    .to_string();
+                            prompts_srv.lock().unwrap().push(body_str);
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                ok_body.len(),
+                                ok_body
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let items: Vec<Item> = (0..4).map(|i| Item::from(format!("Item{i}"))).collect();
+        let req = RankRequest {
+            items,
+            criteria: vec!["CritAlpha".into(), "CritBeta".into(), "CritGamma".into()],
+            config: config::NanojudgeConfig {
+                logprobs: Some(false),
+                deliberation_enabled: Some(false),
+                judgement_distribution: Some("top-heavy".into()),
+                selection_top_k: Some(1),
+                judgements_per_item: Some(18),
+                judgements_per_refit: Some(6),
+                min_uniform_edges: Some(2),
+                retries: Some(0),
+                seed: Some(23),
+                judge: Some(vec![config::JudgeConfig {
+                    endpoint: format!("http://127.0.0.1:{port}"),
+                    model: "single".into(),
+                    temperature: Some(0.0),
+                    max_tokens: Some(64),
+                    concurrency: Some(4),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+            skip_probe: true,
+            ..Default::default()
+        };
+        let out = run_request(req, Arc::new(AtomicBool::new(false)), Arc::new(SilentReporter))
+            .await
+            .unwrap();
+        server.abort();
+        assert_eq!(out.total_judgements, 36);
+
+        // Every single one of the 36 (criterion, ordered pair) prompts on 4
+        // items is distinct — proving the same judge evaluated every ordered
+        // pair once per criterion phrasing with 0 repeats!
+        let all = prompts.lock().unwrap();
+        assert_eq!(all.len(), 36);
+        let uniq: std::collections::HashSet<&String> = all.iter().collect();
+        assert_eq!(
+            uniq.len(),
+            36,
+            "expected all 36 distinct (criterion, ordered pair) prompts without repeats"
         );
     }
 }

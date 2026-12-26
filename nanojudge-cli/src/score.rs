@@ -4,7 +4,8 @@ use std::path::Path;
 
 use nanojudge_core::{
     constants::MAX_LINEUP_SIZE,
-    run_scoring, judge_hash, lineup_verdict_to_edges, Edge, JudgeInfo, LineupVerdict, ScoringOptions,
+    criterion_hash, judge_hash, lineup_verdict_to_edges, run_scoring, Edge, JudgeInfo,
+    LineupVerdict, ScoringOptions,
 };
 
 use crate::args::ScoreArgs;
@@ -180,7 +181,6 @@ fn run_reader_named(
             selection_sharpness: None,
             selection_top_k: 1,
             selection_cutoff: 0.0,
-            selection_coverage: 0.0,
             selection_draws: 1,
             selection_seed: 0,
             regularization_strength,
@@ -506,7 +506,15 @@ fn load_edges_from_reader(
             }
             check_logprobs_consistency(&mut logprobs_mode, line_logprobs, path, line_num)?;
 
+            let criterion_id = record
+                .get("criterion")
+                .and_then(|v| v.as_str())
+                .map(criterion_hash)
+                .unwrap_or(0);
             let mut lineup_edges = lineup_verdict_to_edges(&item_ids, &verdict, judge_id);
+            for e in &mut lineup_edges {
+                e.criterion_id = criterion_id;
+            }
             temper_edges_in_place(&mut lineup_edges, edge_temp);
             edge_judgements.extend(std::iter::repeat_n(total_judgements, lineup_edges.len()));
             edges.extend(lineup_edges);
@@ -596,8 +604,13 @@ fn load_edges_from_reader(
             }
             check_logprobs_consistency(&mut logprobs_mode, line_logprobs, path, line_num)?;
 
+            let criterion_id = record
+                .get("criterion")
+                .and_then(|v| v.as_str())
+                .map(criterion_hash)
+                .unwrap_or(0);
             let tempered = temper_verdict(probs, edge_temp);
-            edges.push(Edge::new(id1, id2, tempered, judge_id));
+            edges.push(Edge::new(id1, id2, tempered, judge_id).with_criterion(criterion_id));
             edge_judgements.push(total_judgements);
             if keep_records {
                 if let Some(obj) = record.as_object_mut() {

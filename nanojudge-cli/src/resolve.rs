@@ -76,8 +76,6 @@ pub struct ResolvedConfig {
     /// Top-heavy selection cutoff (minimum uncertainty ratio to stay a
     /// candidate). In [0, 1); 0 disables the cutoff.
     pub selection_cutoff: f64,
-    /// Top-heavy proportional-fair coverage pull. Finite and >= 0; 0 disables it.
-    pub selection_coverage: f64,
     /// Early-stop confidence for top-heavy runs: end the run once the
     /// probability that every item is on its likelier side of the top-k
     /// boundary (the product of the per-item side probabilities) reaches this
@@ -551,11 +549,6 @@ pub fn resolve_config_with_template(
     if !selection_cutoff.is_finite() || !(0.0..1.0).contains(&selection_cutoff) {
         return Err(Error::Config(format!("cutoff={selection_cutoff}, must be in [0.0, 1.0) — 0 disables the cutoff")));
     }
-    let selection_coverage = merge_opt(shared.coverage, cfg.coverage, "coverage", reporter)
-        .unwrap_or(1.0);
-    if !selection_coverage.is_finite() || selection_coverage < 0.0 {
-        return Err(Error::Config(format!("coverage={selection_coverage}, must be finite and >= 0 (0 disables it)")));
-    }
     // Early stop has deliberately no default: absent means the run always uses
     // its full budget.
     let stop_confidence = merge_opt(shared.stop_confidence, cfg.stop_confidence, "stop-confidence", reporter);
@@ -593,11 +586,6 @@ pub fn resolve_config_with_template(
     }
     let min_uniform_edges = merge_opt(shared.min_uniform_edges, cfg.min_uniform_edges, "min-uniform-edges", reporter)
         .unwrap_or(2);
-    if min_uniform_edges == 0 {
-        // 0 would let top-heavy pairing start before any results exist —
-        // selection weights are only derived after a completed refit.
-        return Err(Error::Config("min-uniform-edges must be at least 1".into()));
-    }
     let judgements_per_refit = merge_opt(shared.judgements_per_refit, cfg.judgements_per_refit, "judgements-per-refit", reporter);
     if judgements_per_refit == Some(0) {
         return Err(Error::Config("judgements-per-refit must be at least 1".into()));
@@ -717,7 +705,6 @@ pub fn resolve_config_with_template(
         selection_top_k,
         selection_draws,
         selection_cutoff,
-        selection_coverage,
         stop_confidence,
         retries,
         deliberation_length,
@@ -764,7 +751,6 @@ mod tests {
             selection_top_k: None,
             selection_draws: None,
             cutoff: None,
-            coverage: None,
             stop_confidence: None,
             retries: None,
             deliberation_length: None,
@@ -1285,5 +1271,14 @@ mod tests {
         assert_eq!(judges.len(), 2);
         assert_eq!(judges[0].weight, 1e308);
         assert_eq!(judges[1].weight, 1e308);
+    }
+
+    #[test]
+    fn test_min_uniform_edges_zero_is_accepted() {
+        let mut cli = default_cli();
+        cli.min_uniform_edges = Some(0);
+        let cfg = one_judge_config();
+        let resolved = resolve_config(&cli, &cfg, &SilentReporter).unwrap();
+        assert_eq!(resolved.min_uniform_edges, 0);
     }
 }

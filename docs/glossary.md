@@ -18,7 +18,7 @@
 
   A two-item judgement produces one edge. A successful lineup judgement can produce up to `lineup_size * (lineup_size - 1) / 2` edges. For example, one three-item judgement can produce three edges, and each item is then incident to two of them. A pair is dropped only when the judge's place probabilities leave both of its members with zero chance of the higher place.
 
-- **Edge count**: The number of surviving derived edges involving an item. It is not the number of judgements containing that item. Uniform-stage thresholds and top-heavy coverage use edge counts.
+- **Edge count**: The number of surviving derived edges involving an item. It is not the number of judgements containing that item. Uniform-stage thresholds use edge counts.
 
 - **Edge weight**: How much an edge contributes to the scoring likelihood. A pair judgement has weight 1. Edges derived from one lineup share that judgement's available information, so they do not each count as an independent full judgement.
 
@@ -42,37 +42,31 @@
 
 - **Uniform**: Does not use top-heavy selection weights. It keeps evidence broad by prioritising the items with the lowest cumulative edge counts. “Uniform” describes item allocation; opponents can still be selected intelligently using ratings and information gain.
 
-- **Uniform stage**: A period in which NanoJudge uses uniform item allocation. In a uniform run this lasts for the entire run. In a top-heavy run it is the initial stage, lasting until every item has at least `min_uniform_edges` incident edges. The transition in a top-heavy run is driven by edge counts, not by how many judgements have been scheduled or how often every item has appeared. `min_uniform_edges` is therefore an edge threshold.
+- **Uniform stage**: A period in which NanoJudge uses uniform item allocation. In a uniform run this lasts for the entire run. In a top-heavy run it is the initial stage, lasting until every item has at least `max(min_uniform_edges, 1)` incident edges (so even with `min_uniform_edges = 0`, top-heavy begins with an initial pass giving every unseen item at least one edge; `0` and `1` behave identically). The transition in a top-heavy run is driven by edge counts, not by how many judgements have been scheduled or how often every item has appeared. `min_uniform_edges` is therefore an edge threshold.
 
-- **Top-heavy**: Allocates more judgements to items whose place in or out of the top k is unresolved. It first selects a focal item from the selection weights, then selects informative opponents for it.
+- **Top-heavy**: Allocates more judgements to items contesting the top-k boundary and resolving ordering inside the top k. Uses a deterministic two-tier weighted D-optimal selector (exact Schur-complement Hessian + Sherman-Morrison updates on the hottest contenders, paired with a deterministic max-heap overflow tier) and avoids repeating ordered prompts per `(judge, criterion)`.
 
-- **Focal item**: The first item chosen for a top-heavy judgement. Its selection weight controls how likely it is to be chosen.
-
-- **Opponent**: An additional item placed with the focal item. Pair judgements have one opponent; larger lineups have several distinct opponents.
-
-- **Matchmaking**: Choosing which items should be judged together. During uniform allocation NanoJudge starts with random matching when some items have no edges, uses nearest-rating matching when the minimum edge count is one, and uses information-gain matching once the minimum is at least two.
+- **Matchmaking**: Choosing which items should be judged together. During uniform allocation NanoJudge starts with random matching when some items have no edges, uses component-connecting nearest-rating matching when the minimum edge count is one, and uses information-gain matching once the minimum is at least two.
 
 - **Information gain**: An estimate of how useful a possible matchup will be for separating the items' strengths. Matchups that may be close are generally more informative than obvious mismatches.
 
-- **Matchmaking sharpness** (`matchmaking_sharpness`): Controls how strongly opponent selection favours high-information matchups. It affects opponent choice, not which item becomes the focal item.
+- **Matchmaking sharpness** (`matchmaking_sharpness`): Controls how strongly uniform-mode opponent selection favours high-information matchups (unused by top-heavy D-optimal selection, which uses exact logistic Fisher information `p*(1-p)`).
 
-- **Selection weight**: A top-heavy item's relative chance of becoming the focal item. It is based on the item's top-k uncertainty ratio, then adjusted by selection sharpness, cutoff, and top-heavy coverage.
+- **Selection weight**: A top-heavy item's relative top-k boundary uncertainty weight, based on its top-k uncertainty ratio adjusted by selection sharpness and cutoff.
 
 - **Top-k chance**: An item's probability of being among the `selection_top_k` strongest items, given what the judgements so far say about every item. It is estimated at each refit by repeatedly drawing a possible strength for every item from its current estimate and uncertainty, and seeing where the item lands.
 
 - **Top-k uncertainty ratio**: The smaller of an item's chances of being in or out of the top k, divided by the larger. It is 1 when the item is as likely in as out and approaches 0 when its side is clear. This is the base of its top-heavy selection weight.
 
-- **Selection sharpness** (`selection_sharpness`): Raises the top-k uncertainty ratio to a power. Lower values flatten focal-item probabilities and explore more; higher values concentrate them more strongly.
+- **Selection sharpness** (`selection_sharpness`): Raises the top-k uncertainty ratio to a power. Lower values flatten importance weights and explore more; higher values concentrate them more strongly.
 
-- **Selection cutoff** (`cutoff`): Removes items whose top-k uncertainty ratio is below the threshold. The two highest-ratio candidates are always retained so a valid judgement can still be formed.
+- **Selection cutoff** (`cutoff`): Drops items whose top-k uncertainty ratio is below the threshold. If every item clears the cutoff (already settled), top-heavy selection falls back to a top pool of `selection_top_k + 10` (at least `lineup_size`) items so a valid batch can still be formed.
 
-- **Selection top k** (`selection_top_k`): How many top places top-heavy selection tries to settle. `selection_top_k = 1` works out which item is first; `selection_top_k = 10` works out which items make the top ten, without caring about their order within it.
+- **Selection top k** (`selection_top_k`): How many top places top-heavy selection tries to settle. `selection_top_k = 1` works out which item is first; larger values (such as `selection_top_k = 10`) focus on identifying and ordering the top `k` items.
 
 - **Selection draws** (`selection_draws`): The number of random draws used at each refit to estimate every item's top-k chance. More draws give a steadier estimate and require more computation.
 
-## Coverage settings
-
-- **Top-heavy coverage** (`coverage`): A proportional fairness adjustment to focal selection. An item's base selection weight is divided by its edge count raised to this value. `0` disables the adjustment; `1` is standard proportional fairness. This does not choose the opponent—the information-gain matchmaker does that afterward.
+## Parser settings
 
 - **Minimum logprob coverage** (`min_logprob_coverage`): The minimum fraction of verdict-token probability mass that must be present in the API's returned top logprobs before NanoJudge trusts the parsed verdict. This is a parser-quality threshold and has nothing to do with item or edge allocation.
 

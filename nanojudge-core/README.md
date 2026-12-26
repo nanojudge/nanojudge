@@ -29,7 +29,6 @@ let result = run_scoring(&item_ids, &edges, &ScoringOptions {
     selection_sharpness: None,
     selection_top_k: 1,
     selection_cutoff: 0.0005,
-    selection_coverage: 1.0,
     selection_draws: 1000,
     selection_seed: 0,
     regularization_strength: 0.01,
@@ -63,7 +62,6 @@ let config = EngineConfig {
     matchmaking_sharpness: 1.0,
     min_uniform_edges: 2,
     regularization_strength: 0.01,
-    selection_coverage: 1.0,
     seed: None, // Some(n) for reproducible pairing
 };
 
@@ -76,21 +74,20 @@ while done < budget {
     // 1. Score existing edges to get posterior summaries for pairing
     if !engine.completed_edges.is_empty() {
         let selection_seed = engine.next_selection_seed(); // fresh top-k draws each refit
-        let scoring = run_scoring(&item_ids, &engine.completed_edges, &ScoringOptions {
+        let scoring_options = ScoringOptions {
             confidence_level: 0.95,
             selection_sharpness: Some(0.5),
             selection_top_k: 1,
             selection_cutoff: 0.0005,
-            selection_coverage: 1.0,
             selection_draws: 1000,
             selection_seed,
             regularization_strength: 0.01,
             prior_tau2: 10.0,
             bias_prior_tau2: 2.0,
             bias_prior_logit: 0.0,
-        }, &judge_info);
-        engine.set_current_posterior(&scoring.item_means, &scoring.item_stds);
-        engine.selection_weights = scoring.selection_weights;
+        };
+        let scoring = run_scoring(&item_ids, &engine.completed_edges, &scoring_options, &judge_info);
+        engine.update_from_scoring(&scoring, &scoring_options);
     }
 
     // 2. Engine selects pairs to collect before the next refit
@@ -131,7 +128,7 @@ while done < budget {
 
 **Uniform**: Every item gets equal judgement time. Good when you care about the full ranking.
 
-**Top-heavy**: Focuses judgements on items whose place in or out of the top k (`selection_top_k`) is still uncertain. Confidently placed items get the uniform-stage minimum while contested boundary items get many more judgements.
+**Top-heavy**: Focuses judgements on items contesting the top `k` (`selection_top_k`) boundary and resolving ordering within the top `k`. Confidently outside items get the uniform-stage minimum while contested items get many more judgements.
 
 The engine handles two stages automatically:
 1. **Uniform stage** (first few refits): uniform pairing until every item has the minimum edge count

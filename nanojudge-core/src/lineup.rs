@@ -148,6 +148,7 @@ pub fn lineup_verdict_to_edges(
                 slot1: a as u8,
                 slot2: b as u8,
                 judge_id,
+                criterion_id: 0,
                 weight: 0.0, // set below
             });
         }

@@ -8,7 +8,7 @@ Works with any OpenAI-compatible API endpoint.
 
 [nanojudge.ai](https://nanojudge.ai) is a hosted version built on this engine, wrapped in a web UI with managed GPU infrastructure.
 
-See the [NanoJudge glossary](docs/glossary.md) for precise definitions of judgements, edges, refits, coverage, and the adaptive-selection terms used below.
+See the [NanoJudge glossary](docs/glossary.md) for precise definitions of judgements, edges, refits, and the adaptive-selection terms used below.
 
 ## How it works
 
@@ -222,8 +222,8 @@ Key settings:
 | `lineup_size` | Items in each judgement. `2` is the default pairwise mode, and up to `9` is supported. |
 | `logprobs` | `true` to read verdict confidence from logprobs, `false` to parse the verdict from text. Not all endpoints support logprobs. Use it when you can, as it gives NanoJudge more information to estimate strengths with. |
 | `judgement_distribution` | `"uniform"` or `"top-heavy"`. Top-heavy concentrates judgements on the contenders for the top spots. |
-| `selection_sharpness` / `cutoff` | Top-heavy tuning. `selection_sharpness` controls how sharply pairing weight concentrates on items whose place in or out of the top k is uncertain (lower = more exploration; default `0.7`). `cutoff` drops items below a minimum uncertainty ratio, keeping at least two (`[0,1)`, default `0` = off). |
-| `selection_top_k` | How many top places top-heavy selection aims to settle (default `1` = first place). `10` is for "find the top ten," where order within the ten doesn't matter. |
+| `selection_sharpness` / `cutoff` | Top-heavy tuning. `selection_sharpness` controls how sharply selection weight concentrates on items whose place in or out of the top k is uncertain (lower = more exploration; default `0.7`). `cutoff` drops items below a minimum uncertainty ratio, falling back to a top pool if every item clears it (`[0,1)`, default `0` = off). |
+| `selection_top_k` | How many top places top-heavy selection aims to settle (default `1` = first place). Larger values (e.g. `10`) focus on identifying and ordering the top `k` items. |
 | `selection_draws` | Random draws used at each refit to estimate every item's chance of being in the top k (default `1000`). More draws give a steadier estimate at more computation. |
 | `stop_confidence` | Early stop for top-heavy runs: end once the probability that every item is on its likelier side of the top-k boundary (in or out) reaches this value. In `(0.5, 1.0)`, e.g. `0.95`. Off by default. |
 

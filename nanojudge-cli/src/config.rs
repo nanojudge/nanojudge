@@ -104,7 +104,6 @@ pub struct NanojudgeConfig {
     pub selection_top_k: Option<usize>,
     pub selection_draws: Option<usize>,
     pub cutoff: Option<f64>,
-    pub coverage: Option<f64>,
     pub stop_confidence: Option<f64>,
     pub retries: Option<usize>,
     pub confidence_level: Option<f64>,
@@ -181,32 +180,25 @@ const DEFAULT_CONFIG_TEMPLATE: &str = "\
 # the lineup size ($optionA through $optionI).
 # lineup_size = 2
 
-# Tuning for the top-heavy distribution. Each item's pairing weight is its
-# uncertainty ratio: min/max of its chance of being in vs out of the top k
-# (`selection_top_k`) — 1 when the item is a coin flip for the top k, near 0
-# once it is confidently in or out — raised to `selection_sharpness`. The
-# first item of each judgement is drawn from these weights; its opponent is
-# picked by info-gain matchmaking from a rating window around it, so the
-# contested boundary gets the judgements.
+# Tuning for the top-heavy distribution. Both pair mode (`lineup_size = 2`)
+# and lineup mode (`lineup_size = 3..=9`) use a deterministic two-tier
+# weighted D-optimal selector focused on the top-k boundary and ordering
+# within the top k.
 #   selection_sharpness: lower = flatter = more exploration; 1.0 = raw ratios (> 0).
-#   selection_top_k: how many top places to settle. 1 = first place; 10 is
-#             right for \"find the top ten, order within them doesn't
-#             matter\". Must be >= 1 and <= number of items.
+#   selection_top_k: how many top places to settle. 1 = first place; 10 focuses
+#             on identifying and ordering the top ten. Must be >= 1 and <= number
+#             of items.
 #   selection_draws: random draws used at every refit to estimate each item's
-#             chance of being in the top k. More = steadier estimate, more
-#             computation. Must be >= 1.
+#             chance of being in the top k (used by stop_confidence).
+#             Must be >= 1.
 #   cutoff:   minimum uncertainty ratio to stay a candidate; items below are
-#             dropped, except the two highest, which are always kept.
-#             [0,1); 0 disables the cutoff.
-#   coverage: proportional-fair pull. Each weight is divided by
-#             edge-count^coverage, pulling cumulative edges toward the
-#             ratio-implied share. 0 = off, 1 = proportional-fair, > 1 over-corrects.
+#             dropped (falling back to a top pool if everything clears the
+#             cutoff). [0,1); 0 disables the cutoff.
 # Only used with judgement_distribution = \"top-heavy\".
 # selection_sharpness = 0.7
 # selection_top_k = 1
 # selection_draws = 1000
 # cutoff = 0.0
-# coverage = 1.0
 
 # Early stop for top-heavy runs. After each interim fit, the run ends early
 # once the probability that every item is on its likelier side of the top-k
@@ -336,8 +328,9 @@ max_tokens = 2048
 # Info-gain exponent for matchmaking. Higher = more exploitation. Default: 1.0.
 # matchmaking_sharpness = 1.0
 
-# Minimum edges per item before the top-heavy distribution kicks in.
-# Must be at least 1. Default: 2.
+# Minimum edges per item before top-heavy concentration kicks in.
+# Top-heavy always starts by giving every unseen item at least one edge,
+# so 0 and 1 behave the same. Default: 2.
 # min_uniform_edges = 2
 
 # Number of judgement attempts scheduled between refits. The value is literal,

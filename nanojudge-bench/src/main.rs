@@ -74,11 +74,6 @@ struct Args {
     #[arg(long)]
     cutoff: Option<f64>,
 
-    /// Top-heavy coverage pull forwarded to the CLI. Omit to use the CLI's
-    /// default (1 = proportional-fair).
-    #[arg(long)]
-    coverage: Option<f64>,
-
     /// Early-stop confidence forwarded to the CLI: end a top-heavy run once
     /// the probability that every item is on its likelier side of the top-k
     /// boundary (the product of per-item side probabilities) reaches this
@@ -209,7 +204,6 @@ struct SharedTrialConfig {
     selection_top_k: Option<usize>,
     selection_draws: Option<usize>,
     cutoff: Option<f64>,
-    coverage: Option<f64>,
     stop_confidence: Option<f64>,
     min_uniform_edges: Option<usize>,
     judgements_per_refit: Option<usize>,
@@ -332,7 +326,6 @@ async fn main() {
         selection_top_k: args.selection_top_k,
         selection_draws: args.selection_draws,
         cutoff: args.cutoff,
-        coverage: args.coverage,
         stop_confidence: args.stop_confidence,
         min_uniform_edges: args.min_uniform_edges,
         judgements_per_refit: args.judgements_per_refit,
@@ -370,7 +363,6 @@ async fn main() {
                 selection_top_k: shared.selection_top_k,
                 selection_draws: shared.selection_draws,
                 cutoff: shared.cutoff,
-                coverage: shared.coverage,
                 stop_confidence: shared.stop_confidence,
                 min_uniform_edges: shared.min_uniform_edges,
                 judgements_per_refit: shared.judgements_per_refit,

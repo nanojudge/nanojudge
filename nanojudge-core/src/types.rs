@@ -25,6 +25,22 @@ pub fn judge_hash(endpoint: &str, model: &str) -> u64 {
     truncated_sha256(format!("judge:{endpoint}\0{model}").as_bytes())
 }
 
+/// Stable identity hash for a criterion phrasing. Truncated SHA-256.
+pub fn criterion_hash(text: &str) -> u64 {
+    truncated_sha256(format!("criterion:{text}").as_bytes())
+}
+
+/// Identifies the judge and criterion phrasing assigned to evaluate one
+/// comparison slot. Top-heavy selection avoids repeating an ordered pair or
+/// lineup for the same `(judge_id, criterion_id)` while any unseen ordering
+/// exists for that slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct JudgementSlot {
+    pub judge_id: u64,
+    pub criterion_id: u64,
+}
+
 /// One edge consumed by the Bradley–Terry scoring model.
 ///
 /// Items are identified by caller-provided `i64` IDs.
@@ -51,6 +67,11 @@ pub struct Edge {
     pub slot2: u8,
     /// Hash of endpoint+model identifying the judge that produced this edge.
     pub judge_id: u64,
+    /// Hash identifying the criterion phrasing used for this judgement (`0`
+    /// when criteria are not distinguished). Used by top-heavy selection so
+    /// each `(judge_id, criterion_id)` pair can evaluate an ordered matchup
+    /// once without repeating the same prompt.
+    pub criterion_id: u64,
     /// Likelihood weight for this edge. Two-item judgements use 1.0. Edges
     /// decomposed from a lineup judgement use `df / k` where `k` is the
     /// number of surviving edges and `df` is `size - 1`, one per ranked place
@@ -59,9 +80,24 @@ pub struct Edge {
 }
 
 impl Edge {
-    /// Build the edge produced by a two-item judgement.
+    /// Build the edge produced by a two-item judgement (with `criterion_id = 0`).
     pub fn new(item1: i64, item2: i64, category_probs: [f64; 2], judge_id: u64) -> Self {
-        Edge { item1, item2, category_probs, slot1: 0, slot2: 1, judge_id, weight: 1.0 }
+        Edge {
+            item1,
+            item2,
+            category_probs,
+            slot1: 0,
+            slot2: 1,
+            judge_id,
+            criterion_id: 0,
+            weight: 1.0,
+        }
+    }
+
+    /// Attach a criterion hash to this edge.
+    pub fn with_criterion(mut self, criterion_id: u64) -> Self {
+        self.criterion_id = criterion_id;
+        self
     }
 }
 
@@ -118,27 +154,20 @@ pub struct ScoringOptions {
     /// Lower sharpness flattens the distribution (more exploration); `1.0`
     /// leaves the ratios as-is. Must be finite and > 0.
     pub selection_sharpness: Option<f64>,
-    /// How many top places the selection aims to settle. Each item's selection
+    /// How many top places the selection aims to settle. Each item's boundary
     /// weight comes from its chance of being among the `selection_top_k`
-    /// strongest items when every item's strength is drawn from its posterior
-    /// and the whole field is ranked. `1` aims at first place (classic
-    /// top-heavy); `10` is right for "find the top ten, order within them
-    /// doesn't matter", since edges then concentrate on the items that might
-    /// or might not be in the top ten while items confidently in or out shed
-    /// weight. Must be in `[1, num_items]`. Ignored when `selection_sharpness`
-    /// is `None`.
+    /// strongest items. `1` aims at first place (classic top-heavy); larger
+    /// values (e.g. `10`) focus judgements on the top-k boundary and resolving
+    /// ordering within the top k, while items confidently outside shed weight.
+    /// Must be in `[1, num_items]`. Ignored when `selection_sharpness` is
+    /// `None`.
     pub selection_top_k: usize,
     /// Minimum uncertainty ratio an item needs to stay a selection candidate.
-    /// Items below are dropped to weight 0, except the two highest-ratio items,
-    /// which are always kept so a pair can always be formed. In [0, 1); 0
+    /// Items below are dropped to weight 0 (in `ScoringResult::selection_weights`,
+    /// the two highest-ratio items are kept; top-heavy D-opt selection falls
+    /// back to a top pool if every item clears the cutoff). In [0, 1); 0
     /// disables the cutoff. Ignored when `selection_sharpness` is `None`.
     pub selection_cutoff: f64,
-    /// Proportional-fair coverage pull. Each item's ratio weight is divided by
-    /// `edge_counts^selection_coverage`, pulling its cumulative edge count
-    /// toward its ratio-implied share. 0 disables it (pure ratio sampling); 1 is
-    /// standard proportional-fair; > 1 over-corrects toward equal coverage. Must
-    /// be finite and >= 0. Ignored when `selection_sharpness` is `None`.
-    pub selection_coverage: f64,
     /// How many random draws of the whole field estimate each item's chance of
     /// being in the top `selection_top_k`. More draws give a steadier estimate
     /// at proportionally more computation per scoring call. Must be >= 1.
@@ -164,11 +193,12 @@ pub struct ScoringOptions {
 pub struct ScoringResult {
     /// Ranked items, sorted by score descending.
     pub rankings: Vec<RankedItem>,
-    /// Top-heavy item-selection weights per item, in the same order as input
-    /// `item_ids`: each item's sharpened uncertainty ratio around the top-k
-    /// boundary, with sub-cutoff items zeroed. Drives top-heavy pairing: the
-    /// first item of each pair is drawn from these weights. `None` when
-    /// `selection_sharpness` was `None`.
+    /// Diagnostic top-k uncertainty weights per item, in the same order as
+    /// input `item_ids`: each item's sharpened uncertainty ratio around the
+    /// top-k boundary, with sub-cutoff items zeroed (keeping at least the two
+    /// highest-ratio items). `None` when `selection_sharpness` was `None`.
+    /// Top-heavy D-optimal selection computes its own deterministic weights
+    /// directly from `item_means` and `item_stds`.
     pub selection_weights: Option<Vec<f64>>,
     /// ln P(every item sits on its posterior-favored side of the top-k
     /// boundary): the sum over all items of `ln(max(A, 1−A))`, where `A` is

@@ -25,8 +25,8 @@
 //!
 //! // category_probs = [P(item1 wins), P(item2 wins)]
 //! let edges = vec![
-//!     Edge { slot1: 0, slot2: 1, item1: 100, item2: 200, category_probs: [1.0, 0.0], judge_id, weight: 1.0 },
-//!     Edge { slot1: 0, slot2: 1, item1: 200, item2: 300, category_probs: [0.7, 0.3], judge_id, weight: 1.0 },
+//!     Edge::new(100, 200, [1.0, 0.0], judge_id),
+//!     Edge::new(200, 300, [0.7, 0.3], judge_id),
 //! ];
 //!
 //! let judge_info = JudgeInfo {
@@ -39,7 +39,6 @@
 //!     selection_sharpness: None,
 //!     selection_top_k: 1,
 //!     selection_cutoff: 0.0005,
-//!     selection_coverage: 1.0,
 //!     selection_draws: 1000,
 //!     selection_seed: 0,
 //!     regularization_strength: 0.01,
@@ -67,6 +66,7 @@ pub mod pairing;
 pub mod scoring;
 pub mod seed;
 mod sha256;
+mod top_heavy_dopt;
 pub mod lineup;
 pub mod types;
 
@@ -77,12 +77,12 @@ pub use engine::{
 };
 pub use pairing::{
     calculate_info_gain, calculate_integrated_info_gain,
-    generate_uniform_pairings, generate_top_heavy_pairings,
+    generate_uniform_pairings,
     get_effective_judgement_distribution, JudgementDistribution,
 };
 pub use scoring::run_scoring;
 pub use lineup::{lineup_verdict_to_edges, LineupVerdict};
 pub use types::{
-    item_hash, judge_hash, prompt_hash, Edge, JudgeAnalytics, JudgeInfo, Pair, RankedItem,
-    ScoringOptions, ScoringResult,
+    criterion_hash, item_hash, judge_hash, prompt_hash, Edge, JudgeAnalytics, JudgeInfo,
+    JudgementSlot, Pair, RankedItem, ScoringOptions, ScoringResult,
 };

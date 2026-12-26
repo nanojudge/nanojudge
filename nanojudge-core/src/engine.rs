@@ -5,15 +5,16 @@
 ///
 /// Items are identified by caller-provided `i64` IDs.
 use crate::bradley_terry::BradleyTerry;
-use crate::constants::INITIAL_BRADLEY_TERRY_RATING;
+use crate::constants::{INITIAL_BRADLEY_TERRY_RATING, MAX_LINEUP_SIZE};
 use crate::pairing::{
-    assert_lineup_size, generate_uniform_pairings_indexed,
-    generate_top_heavy_pairings_indexed, generate_uniform_lineups_indexed,
-    generate_top_heavy_lineups_indexed, get_effective_judgement_distribution,
-    JudgementDistribution,
+    assert_lineup_size, generate_uniform_lineups_indexed, generate_uniform_pairings_indexed,
+    get_effective_judgement_distribution, JudgementDistribution,
 };
 use crate::seed::make_rng;
-use crate::types::{Edge, IdMap, Pair, Lineup};
+use crate::top_heavy_dopt::{
+    generate_top_heavy_dopt_lineups, generate_top_heavy_dopt_pairs, TopHeavyContext, WeightedEdge,
+};
+use crate::types::{Edge, IdMap, JudgementSlot, Lineup, Pair, ScoringOptions, ScoringResult};
 use rand::rngs::StdRng;
 
 /// P(item1 wins) from a verdict distribution, for the Bradley-Terry
@@ -27,17 +28,15 @@ fn matchmaking_win_prob(probs: &[f64; 2]) -> f64 {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct EngineConfig {
     pub judgement_distribution: JudgementDistribution,
+    /// Info-gain exponent for opponent window sampling in uniform mode
+    /// (unused by top-heavy selection, which uses exact logistic Fisher
+    /// information `p*(1-p)`).
     pub matchmaking_sharpness: f64,
     pub min_uniform_edges: usize,
     /// Ghost-player regularization for the interim BT MLE refits that drive
     /// uniform-mode matchmaking. Set it to the same value passed to
     /// `run_scoring` so pairing and scoring regularize alike.
     pub regularization_strength: f64,
-    /// Proportional-fair coverage exponent used to decay top-heavy selection
-    /// weights inside a batch as items are scheduled (`0.0` disables intra-batch
-    /// decay). Set it to the same value passed to
-    /// `ScoringOptions::selection_coverage`.
-    pub selection_coverage: f64,
     pub seed: Option<u64>,
 }
 
@@ -54,21 +53,46 @@ pub struct RankingEngine {
     /// across refits.
     pub item1_edge_counts: Vec<usize>,
 
+    /// Completed ordered lineups recorded via [`Self::record_lineup`]
+    /// (internal item indices in presentation order, paired with their
+    /// `(judge_id, criterion_id)` slot). Used by top-heavy lineup selection to
+    /// avoid repeating ordered lineups for the same `(judge_id, criterion_id)`
+    /// while unplayed orderings remain.
+    completed_lineups: Vec<(Vec<usize>, JudgementSlot)>,
+
+    /// Per-item presentation slot counts across completed lineups (lazily
+    /// allocated on first [`Self::record_lineup`]). Used to balance slot
+    /// exposure across slots `0..lineup_size` in top-heavy lineup selection.
+    lineup_slot_counts: Vec<[usize; MAX_LINEUP_SIZE]>,
+
+    /// Ordered pairs that were attempted by a `(judge_id, criterion_id)` slot
+    /// and failed (request error or unparseable/low-coverage reply). Counted
+    /// against that slot's ordered-rematch cap without adding any evidence to
+    /// `completed_edges` or the Hessian.
+    failed_pairs: Vec<(usize, usize, JudgementSlot)>,
+
+    /// Ordered lineups (size 3..=9) that were attempted by a
+    /// `(judge_id, criterion_id)` slot and failed. Counted against that slot's
+    /// ordered lineup cap without adding any evidence to `completed_edges`, the
+    /// Hessian, or presentation slot counts.
+    failed_lineups: Vec<(Vec<usize>, JudgementSlot)>,
+
     /// Current BT ratings (indexed internally 0..num_items).
     current_ratings: Vec<f64>,
 
     /// Posterior stds of `current_ratings`, present only when the ratings came
-    /// from an interim posterior fit via `set_current_posterior()`. When set,
-    /// opponent matchmaking integrates the win probability over this
-    /// uncertainty (`calculate_integrated_info_gain`); when `None` (MLE
-    /// ratings) the plug-in info gain is used.
+    /// from an interim posterior fit via `set_current_posterior()` or
+    /// `update_from_scoring()`. When set, uniform opponent matchmaking
+    /// integrates the win probability over this uncertainty
+    /// (`calculate_integrated_info_gain`); when `None` (MLE ratings) the
+    /// plug-in info gain is used.
     current_stds: Option<Vec<f64>>,
 
-    /// Per-item selection weights for top-heavy pairing (indexed 0..num_items,
-    /// same order as item_ids). Caller MUST set this before calling
-    /// `generate_pairs()` when using the TopHeavy distribution past
-    /// the uniform stage. The engine will panic if missing.
-    pub selection_weights: Option<Vec<f64>>,
+    /// Top-heavy selection context (top-k, sharpness, cutoff, prior variances,
+    /// panel positional bias, active judge IDs) installed by
+    /// `update_from_scoring()`. Required by `generate_pairs()` and
+    /// `generate_lineups()` once in the TopHeavy stage.
+    top_heavy_context: Option<TopHeavyContext>,
 
     config: EngineConfig,
     rng: StdRng,
@@ -82,7 +106,6 @@ impl RankingEngine {
     /// - if `item_ids` contains a duplicate ID
     /// - if there are fewer than two items
     /// - if `config.regularization_strength` is not finite and `> 0.0`
-    /// - if `config.selection_coverage` is not finite and `>= 0.0`
     pub fn new(item_ids: &[i64], config: EngineConfig) -> Self {
         let id_map = IdMap::from_ids(item_ids);
         let num_items = id_map.len();
@@ -92,11 +115,6 @@ impl RankingEngine {
             "regularization_strength must be finite and > 0.0, got {}",
             config.regularization_strength,
         );
-        assert!(
-            config.selection_coverage.is_finite() && config.selection_coverage >= 0.0,
-            "selection_coverage must be finite and >= 0.0, got {}",
-            config.selection_coverage,
-        );
 
         let rng = make_rng(config.seed, crate::seed::SUBSYSTEM_PAIRING);
 
@@ -105,9 +123,13 @@ impl RankingEngine {
             completed_edges: Vec::new(),
             edge_counts: vec![0; num_items],
             item1_edge_counts: vec![0; num_items],
+            completed_lineups: Vec::new(),
+            lineup_slot_counts: Vec::new(),
+            failed_pairs: Vec::new(),
+            failed_lineups: Vec::new(),
             current_ratings: vec![INITIAL_BRADLEY_TERRY_RATING; num_items],
             current_stds: None,
-            selection_weights: None,
+            top_heavy_context: None,
             config,
             rng,
         }
@@ -119,8 +141,8 @@ impl RankingEngine {
     }
 
     /// The judgement distribution the next generated set will use, given the
-    /// edge counts so far. Top-heavy only once every item has reached
-    /// `min_uniform_edges` (otherwise uniform pairing).
+    /// edge counts so far. Top-heavy only once every item has reached at least
+    /// `min_uniform_edges.max(1)` edges (otherwise uniform pairing).
     pub fn effective_distribution(&self) -> JudgementDistribution {
         get_effective_judgement_distribution(
             self.config.judgement_distribution,
@@ -139,12 +161,99 @@ impl RankingEngine {
         self.rng.random()
     }
 
-    /// Generate exactly `pairs_count` pairs using the current effective
-    /// distribution. Uniform generation balances cumulative incident edge
-    /// counts even when the request is too small to include every item or large
-    /// enough to include every item several times.
+    fn weighted_edges(&self) -> Vec<WeightedEdge> {
+        self.completed_edges
+            .iter()
+            .map(|e| WeightedEdge {
+                u: self.id_map.to_idx(e.item1),
+                v: self.id_map.to_idx(e.item2),
+                weight: e.weight,
+                slot1: e.slot1,
+                slot2: e.slot2,
+                slot: JudgementSlot {
+                    judge_id: e.judge_id,
+                    criterion_id: e.criterion_id,
+                },
+            })
+            .collect()
+    }
+
+    /// Resolve the unique `criterion_id` for single-judge/single-criterion
+    /// convenience calls (`generate_pairs` / `generate_lineups`), panicking if
+    /// multiple criteria have been recorded (requiring `*_for_slots`).
+    fn single_criterion_id(&self) -> u64 {
+        let mut seen: Option<u64> = None;
+        for cid in self
+            .completed_edges
+            .iter()
+            .map(|e| e.criterion_id)
+            .chain(self.completed_lineups.iter().map(|(_, s)| s.criterion_id))
+            .chain(self.failed_pairs.iter().map(|(_, _, s)| s.criterion_id))
+            .chain(self.failed_lineups.iter().map(|(_, s)| s.criterion_id))
+        {
+            match seen {
+                None => seen = Some(cid),
+                Some(prev) => assert_eq!(
+                    prev, cid,
+                    "TopHeavy selection with multiple criteria requires generate_pairs_for_slots / generate_lineups_for_slots"
+                ),
+            }
+        }
+        seen.unwrap_or(0)
+    }
+
+    /// Generate `pairs_count` pairs for a single-judge, single-criterion run
+    /// using the current effective distribution.
+    ///
+    /// For multi-judge or multi-criterion runs (including runs with a weight-0
+    /// prior-only judge), assign `(judge_id, criterion_id)` slots first and
+    /// call [`Self::generate_pairs_for_slots`] so top-heavy selection tracks
+    /// seen ordered pairs per `(judge_id, criterion_id)`.
+    ///
+    /// # Panics
+    ///
+    /// Panics in top-heavy mode if [`Self::update_from_scoring`] was not called
+    /// with `ScoringOptions::selection_sharpness` set, or if more than one
+    /// judge or criterion is present in the run (requiring
+    /// `generate_pairs_for_slots`).
     pub fn generate_pairs(&mut self, pairs_count: usize) -> Vec<Pair> {
+        let effective_judgement_distribution = self.effective_distribution();
+        match effective_judgement_distribution {
+            JudgementDistribution::Uniform => {
+                let slots = vec![JudgementSlot { judge_id: 0, criterion_id: 0 }; pairs_count];
+                self.generate_pairs_for_slots(&slots)
+            }
+            JudgementDistribution::TopHeavy => {
+                let ctx = self.top_heavy_context.expect(
+                    "TopHeavy pair generation requires update_from_scoring() with selection_sharpness set before generating pairs",
+                );
+                let judge_id = ctx.single_judge_id.expect(
+                    "TopHeavy pair generation with multiple judges requires generate_pairs_for_slots(&slots)",
+                );
+                let criterion_id = self.single_criterion_id();
+                let slots = vec![JudgementSlot { judge_id, criterion_id }; pairs_count];
+                self.generate_pairs_for_slots(&slots)
+            }
+        }
+    }
+
+    /// Generate `slots.len()` pairs using the current effective distribution,
+    /// where `slots[t]` is the `(judge_id, criterion_id)` assigned to evaluate
+    /// pair `t`.
+    ///
+    /// In `TopHeavy` mode, each pair `t` is chosen specifically to be unseen
+    /// (neither completed nor failed) by `slots[t]` while any unseen ordered
+    /// pair exists for that `(judge_id, criterion_id)` — guaranteeing zero
+    /// prompt repeats even under skewed judge weights, weight-0 prior-only
+    /// judges, or multiple criterion phrasings.
+    ///
+    /// # Panics
+    ///
+    /// Panics in top-heavy mode if [`Self::update_from_scoring`] was not called
+    /// with `ScoringOptions::selection_sharpness` set.
+    pub fn generate_pairs_for_slots(&mut self, slots: &[JudgementSlot]) -> Vec<Pair> {
         let num_items = self.id_map.len();
+        let pairs_count = slots.len();
 
         let effective_judgement_distribution = self.effective_distribution();
 
@@ -172,20 +281,23 @@ impl RankingEngine {
                 )
             }
             JudgementDistribution::TopHeavy => {
-                let selection_weights = self.selection_weights.as_ref()
-                    .expect("TopHeavy distribution requires selection_weights to be set before generating pairs");
-
-                generate_top_heavy_pairings_indexed(
+                let ctx = self.top_heavy_context.expect(
+                    "TopHeavy pair generation requires update_from_scoring() with selection_sharpness set before generating pairs",
+                );
+                let stds = self.current_stds.as_deref().expect(
+                    "TopHeavy pair generation requires posterior stds from update_from_scoring()",
+                );
+                let weighted_edges = self.weighted_edges();
+                generate_top_heavy_dopt_pairs(
                     num_items,
-                    pairs_count,
-                    selection_weights,
+                    slots,
+                    &weighted_edges,
+                    &self.failed_pairs,
                     &self.current_ratings,
-                    self.current_stds.as_deref(),
-                    self.config.matchmaking_sharpness,
+                    stds,
+                    ctx,
                     &self.item1_edge_counts,
                     &self.edge_counts,
-                    self.config.selection_coverage,
-                    &mut self.rng,
                 )
             }
         };
@@ -196,19 +308,68 @@ impl RankingEngine {
         }).collect()
     }
 
-    /// Generate `lineups_count` lineups of `lineup_size` items each,
-    /// using the current effective distribution. The lineup analogue of
-    /// `generate_pairs`. Each lineup receives one judgement, then is folded into
-    /// edges by the caller via `lineup::lineup_verdict_to_edges` before being fed
-    /// back through `record_edges`.
+    /// Generate `lineups_count` lineups of `lineup_size` items each for a
+    /// single-judge, single-criterion run using the current effective
+    /// distribution.
+    ///
+    /// For multi-judge or multi-criterion runs (including runs with a weight-0
+    /// prior-only judge), assign `(judge_id, criterion_id)` slots first and
+    /// call [`Self::generate_lineups_for_slots`].
     ///
     /// # Panics
     ///
-    /// Panics under the same conditions as `generate_pairs`: top-heavy generation
-    /// with `selection_weights` unset or malformed.
+    /// Panics if `lineup_size` is outside `2..=9`, or in top-heavy mode if
+    /// [`Self::update_from_scoring`] was not called with
+    /// `ScoringOptions::selection_sharpness` set or if more than one judge or
+    /// criterion is present in the run.
     pub fn generate_lineups(&mut self, lineups_count: usize, lineup_size: usize) -> Vec<Lineup> {
         assert_lineup_size(lineup_size);
+        let effective_judgement_distribution = self.effective_distribution();
+        match effective_judgement_distribution {
+            JudgementDistribution::Uniform => {
+                let slots = vec![JudgementSlot { judge_id: 0, criterion_id: 0 }; lineups_count];
+                self.generate_lineups_for_slots(&slots, lineup_size)
+            }
+            JudgementDistribution::TopHeavy => {
+                let ctx = self.top_heavy_context.expect(
+                    "TopHeavy lineup generation requires update_from_scoring() with selection_sharpness set before generating lineups",
+                );
+                let judge_id = ctx.single_judge_id.expect(
+                    "TopHeavy lineup generation with multiple judges requires generate_lineups_for_slots(&slots, lineup_size)",
+                );
+                let criterion_id = self.single_criterion_id();
+                let slots = vec![JudgementSlot { judge_id, criterion_id }; lineups_count];
+                self.generate_lineups_for_slots(&slots, lineup_size)
+            }
+        }
+    }
+
+    /// Generate `slots.len()` lineups of `lineup_size` items each, where
+    /// `slots[t]` is the `(judge_id, criterion_id)` assigned to evaluate lineup
+    /// `t`.
+    ///
+    /// Each lineup receives one judgement, then is folded into edges by the
+    /// caller via `lineup::lineup_verdict_to_edges` before being fed back
+    /// through `record_edges` (and [`Self::record_lineup`] so top-heavy lineup
+    /// selection tracks per-slot ordered lineups and presentation slots).
+    ///
+    /// In `TopHeavy` mode, returned lineups are already ordered in
+    /// slot-balanced presentation order (`A, B, C, ...`) chosen specifically to
+    /// be unseen by `slots[t]` while an unseen ordering exists.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `lineup_size` is outside `2..=9`, or in top-heavy mode if
+    /// [`Self::update_from_scoring`] was not called with
+    /// `ScoringOptions::selection_sharpness` set.
+    pub fn generate_lineups_for_slots(
+        &mut self,
+        slots: &[JudgementSlot],
+        lineup_size: usize,
+    ) -> Vec<Lineup> {
+        assert_lineup_size(lineup_size);
         let num_items = self.id_map.len();
+        let lineups_count = slots.len();
 
         let effective_judgement_distribution = self.effective_distribution();
 
@@ -224,21 +385,42 @@ impl RankingEngine {
                 &mut self.rng,
             ),
             JudgementDistribution::TopHeavy => {
-                let selection_weights = self.selection_weights.as_ref()
-                    .expect("TopHeavy distribution requires selection_weights to be set before generating lineups");
-
-                generate_top_heavy_lineups_indexed(
-                    num_items,
-                    lineups_count,
-                    lineup_size,
-                    selection_weights,
-                    &self.current_ratings,
-                    self.current_stds.as_deref(),
-                    self.config.matchmaking_sharpness,
-                    &self.edge_counts,
-                    self.config.selection_coverage,
-                    &mut self.rng,
-                )
+                let ctx = self.top_heavy_context.expect(
+                    "TopHeavy lineup generation requires update_from_scoring() with selection_sharpness set before generating lineups",
+                );
+                let stds = self.current_stds.as_deref().expect(
+                    "TopHeavy lineup generation requires posterior stds from update_from_scoring()",
+                );
+                let weighted_edges = self.weighted_edges();
+                if lineup_size == 2 {
+                    generate_top_heavy_dopt_pairs(
+                        num_items,
+                        slots,
+                        &weighted_edges,
+                        &self.failed_pairs,
+                        &self.current_ratings,
+                        stds,
+                        ctx,
+                        &self.item1_edge_counts,
+                        &self.edge_counts,
+                    )
+                    .into_iter()
+                    .map(|(a, b)| vec![a, b])
+                    .collect()
+                } else {
+                    generate_top_heavy_dopt_lineups(
+                        num_items,
+                        slots,
+                        lineup_size,
+                        &weighted_edges,
+                        &self.completed_lineups,
+                        &self.failed_lineups,
+                        &self.current_ratings,
+                        stds,
+                        ctx,
+                        &self.lineup_slot_counts,
+                    )
+                }
             }
         };
 
@@ -247,6 +429,87 @@ impl RankingEngine {
             .into_iter()
             .map(|lineup| lineup.into_iter().map(|idx| self.id_map.to_id(idx)).collect())
             .collect()
+    }
+
+    /// Record a completed ordered lineup presentation (caller IDs in slot order
+    /// `0..lineup.len()` alongside the `(judge_id, criterion_id)` slot that
+    /// evaluated it).
+    ///
+    /// Call alongside [`Self::record_edges`] in 3+ way runs so top-heavy lineup
+    /// selection balances per-slot exposure and avoids repeating an exact
+    /// ordered lineup for the same `(judge_id, criterion_id)` while unplayed
+    /// orderings remain.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `lineup.len()` is outside `2..=9`, if any item ID was not in
+    /// the `item_ids` the engine was created with, or if `lineup` contains
+    /// duplicate item IDs.
+    pub fn record_lineup(&mut self, lineup: &[i64], slot: JudgementSlot) {
+        assert_lineup_size(lineup.len());
+        let indices: Vec<usize> = lineup.iter().map(|&id| self.id_map.to_idx(id)).collect();
+        for a in 0..indices.len() {
+            for b in (a + 1)..indices.len() {
+                assert_ne!(
+                    indices[a], indices[b],
+                    "record_lineup requires distinct item IDs, got {lineup:?}"
+                );
+            }
+        }
+        if self.lineup_slot_counts.is_empty() {
+            self.lineup_slot_counts = vec![[0usize; MAX_LINEUP_SIZE]; self.id_map.len()];
+        }
+        for (slot_pos, &idx) in indices.iter().enumerate() {
+            self.lineup_slot_counts[idx][slot_pos] += 1;
+        }
+        self.completed_lineups.push((indices, slot));
+    }
+
+    /// Completed ordered lineups recorded via [`Self::record_lineup`], mapped
+    /// back to caller item IDs in presentation order with their
+    /// `(judge_id, criterion_id)` slot.
+    pub fn completed_lineups(&self) -> Vec<(Lineup, JudgementSlot)> {
+        self.completed_lineups
+            .iter()
+            .map(|(indices, slot)| {
+                (
+                    indices.iter().map(|&idx| self.id_map.to_id(idx)).collect(),
+                    *slot,
+                )
+            })
+            .collect()
+    }
+
+    /// Record a failed judgement attempt (request failure or unparseable reply)
+    /// for an ordered pair (`items.len() == 2`) or lineup (`items.len() in 3..=9`)
+    /// by `slot` (`(judge_id, criterion_id)`).
+    ///
+    /// Marks `(items, slot)` as already tried for top-heavy repeat avoidance so
+    /// deterministic selection moves on instead of retrying a persistently
+    /// failing prompt, without adding any edge to `completed_edges`,
+    /// `edge_counts`, or the posterior fit.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `items.len()` is outside `2..=9`, if any item ID was not in
+    /// the `item_ids` the engine was created with, or if `items` contains
+    /// duplicate item IDs.
+    pub fn record_failed_judgement(&mut self, items: &[i64], slot: JudgementSlot) {
+        assert_lineup_size(items.len());
+        let indices: Vec<usize> = items.iter().map(|&id| self.id_map.to_idx(id)).collect();
+        for a in 0..indices.len() {
+            for b in (a + 1)..indices.len() {
+                assert_ne!(
+                    indices[a], indices[b],
+                    "record_failed_judgement requires distinct item IDs, got {items:?}"
+                );
+            }
+        }
+        if indices.len() == 2 {
+            self.failed_pairs.push((indices[0], indices[1], slot));
+        } else {
+            self.failed_lineups.push((indices, slot));
+        }
     }
 
     /// Record edges collected before a refit.
@@ -289,9 +552,10 @@ impl RankingEngine {
         for i in 0..num_items {
             self.current_ratings[i] = bt.get_score(i).ln();
         }
-        // MLE point estimates carry no posterior uncertainty; any stds from an
-        // earlier posterior fit would be stale against these fresh ratings.
+        // MLE point estimates carry no posterior uncertainty; any stds or
+        // top-heavy context from an earlier posterior fit would be stale.
         self.current_stds = None;
+        self.top_heavy_context = None;
     }
 
     /// Replace the rating state with an interim posterior summary: per-item
@@ -300,6 +564,10 @@ impl RankingEngine {
     /// `ScoringResult::item_stds` are already in that order). While set, the
     /// stds make opponent matchmaking integrate win probabilities over the
     /// rating uncertainty instead of using point estimates.
+    ///
+    /// Clears any previously installed top-heavy context so stale bias/prior
+    /// parameters cannot linger with fresh ratings. For top-heavy pair
+    /// generation, call [`Self::update_from_scoring`] instead.
     ///
     /// # Panics
     ///
@@ -310,6 +578,98 @@ impl RankingEngine {
         assert_eq!(stds.len(), num_items, "stds length mismatch");
         self.current_ratings.copy_from_slice(means);
         self.current_stds = Some(stds.to_vec());
+        self.top_heavy_context = None;
+    }
+
+    /// Install the posterior summary and pairing parameters from an interim
+    /// [`crate::run_scoring`] call. Updates ratings, posterior stds, and the
+    /// top-heavy pair/lineup selection context (top-k, sharpness, cutoff, prior
+    /// variances, and panel positional bias).
+    ///
+    /// # Panics
+    ///
+    /// - if `result.item_means` or `result.item_stds` length mismatches the
+    ///   item count or contains non-finite values (or negative stds)
+    /// - if `result.panel_positional_bias` is not finite and in `(0.0, 1.0)`
+    /// - if `options.prior_tau2` or `options.bias_prior_tau2` is not finite
+    ///   and `> 0.0`
+    /// - if `options.selection_sharpness` is `Some(s)` and `s` is not finite
+    ///   and `> 0.0`, `options.selection_top_k` is outside `1..=num_items`, or
+    ///   `options.selection_cutoff` is not finite or outside `[0.0, 1.0)`
+    pub fn update_from_scoring(&mut self, result: &ScoringResult, options: &ScoringOptions) {
+        let num_items = self.id_map.len();
+        assert_eq!(result.item_means.len(), num_items, "item_means length mismatch");
+        assert_eq!(result.item_stds.len(), num_items, "item_stds length mismatch");
+        assert!(
+            result.item_means.iter().all(|m| m.is_finite()),
+            "item_means must be finite"
+        );
+        assert!(
+            result.item_stds.iter().all(|s| s.is_finite() && *s >= 0.0),
+            "item_stds must be finite and >= 0.0"
+        );
+        assert!(
+            result.panel_positional_bias.is_finite()
+                && result.panel_positional_bias > 0.0
+                && result.panel_positional_bias < 1.0,
+            "panel_positional_bias must be finite and in (0.0, 1.0), got {}",
+            result.panel_positional_bias
+        );
+        assert!(
+            options.regularization_strength.is_finite() && options.regularization_strength >= 0.0,
+            "regularization_strength must be finite and >= 0.0, got {}",
+            options.regularization_strength
+        );
+        assert!(
+            options.prior_tau2.is_finite() && options.prior_tau2 > 0.0,
+            "prior_tau2 must be finite and > 0.0, got {}",
+            options.prior_tau2
+        );
+        assert!(
+            options.bias_prior_tau2.is_finite() && options.bias_prior_tau2 > 0.0,
+            "bias_prior_tau2 must be finite and > 0.0, got {}",
+            options.bias_prior_tau2
+        );
+
+        let single_judge_id = if result.judge_analytics.len() == 1 {
+            Some(result.judge_analytics[0].judge_id)
+        } else {
+            None
+        };
+
+        let top_heavy_context = options.selection_sharpness.map(|sharpness| {
+            assert!(
+                sharpness.is_finite() && sharpness > 0.0,
+                "selection_sharpness must be finite and > 0.0, got {sharpness}"
+            );
+            assert!(
+                options.selection_top_k >= 1 && options.selection_top_k <= num_items,
+                "selection_top_k={} must be in [1, num_items={num_items}]",
+                options.selection_top_k
+            );
+            assert!(
+                options.selection_cutoff.is_finite()
+                    && options.selection_cutoff >= 0.0
+                    && options.selection_cutoff < 1.0,
+                "selection_cutoff must be finite and in [0.0, 1.0), got {}",
+                options.selection_cutoff
+            );
+            let pb = result.panel_positional_bias.clamp(1e-6, 1.0 - 1e-6);
+            TopHeavyContext {
+                top_k: options.selection_top_k,
+                selection_sharpness: sharpness,
+                selection_cutoff: options.selection_cutoff,
+                regularization_strength: options.regularization_strength,
+                prior_tau2: options.prior_tau2,
+                bias_prior_tau2: options.bias_prior_tau2,
+                bias_logit: (pb / (1.0 - pb)).ln(),
+                single_judge_id,
+            }
+        });
+
+        self.current_ratings.copy_from_slice(&result.item_means);
+        self.current_stds = Some(result.item_stds.clone());
+        self.top_heavy_context = top_heavy_context;
     }
 
     pub fn current_ratings(&self) -> &[f64] {
@@ -419,7 +779,7 @@ mod tests {
 
     fn make_input(id1: i64, id2: i64, prob: f64) -> Edge {
         let category_probs = if prob > 0.5 { [1.0, 0.0] } else { [0.0, 1.0] };
-        Edge { slot1: 0, slot2: 1, item1: id1, item2: id2, category_probs, judge_id: 0, weight: 1.0 }
+        Edge { slot1: 0, slot2: 1, item1: id1, item2: id2, category_probs, judge_id: 0, criterion_id: 0, weight: 1.0 }
     }
 
     #[test]
@@ -430,7 +790,6 @@ mod tests {
             matchmaking_sharpness: 1.0,
             min_uniform_edges: 3,
             regularization_strength: 0.01,
-            selection_coverage: 1.0,
             seed: None,
         };
 
@@ -466,7 +825,6 @@ mod tests {
             matchmaking_sharpness: 1.0,
             min_uniform_edges: 2,
             regularization_strength: 0.01,
-            selection_coverage: 1.0,
             seed: Some(7),
         };
         let mut engine = RankingEngine::new(&item_ids, config);
@@ -485,7 +843,6 @@ mod tests {
             matchmaking_sharpness: 1.0,
             min_uniform_edges: 1,
             regularization_strength: 0.01,
-            selection_coverage: 1.0,
             seed: Some(11),
         };
         let mut engine = RankingEngine::new(&item_ids, config);
@@ -508,7 +865,6 @@ mod tests {
             matchmaking_sharpness: 1.0,
             min_uniform_edges: 2,
             regularization_strength: 0.01,
-            selection_coverage: 1.0,
             seed: Some(13),
         };
         let mut engine = RankingEngine::new(&item_ids, config);
@@ -539,7 +895,6 @@ mod tests {
             matchmaking_sharpness: 1.0,
             min_uniform_edges: 3,
             regularization_strength: 0.01,
-            selection_coverage: 1.0,
             seed: None,
         };
         let mut engine = RankingEngine::new(&item_ids, config);
@@ -565,7 +920,6 @@ mod tests {
             matchmaking_sharpness: 1.0,
             min_uniform_edges: 3,
             regularization_strength: 0.01,
-            selection_coverage: 1.0,
             seed: None,
         };
         let mut engine = RankingEngine::new(&[1, 2, 3], config);
@@ -580,7 +934,6 @@ mod tests {
             matchmaking_sharpness: 1.0,
             min_uniform_edges: 3,
             regularization_strength: 0.01,
-            selection_coverage: 1.0,
             seed: None,
         };
         let _ = RankingEngine::new(&[1], config);
@@ -597,7 +950,6 @@ mod tests {
             matchmaking_sharpness: 1.0,
             min_uniform_edges: 3,
             regularization_strength: 0.01,
-            selection_coverage: 1.0,
             seed: None,
         };
         let mut engine = RankingEngine::new(&item_ids, config);
@@ -613,7 +965,6 @@ mod tests {
             matchmaking_sharpness: 1.0,
             min_uniform_edges: 3,
             regularization_strength: 0.01,
-            selection_coverage: 1.0,
             seed: None,
         };
         let mut engine = RankingEngine::new(&item_ids, config);
@@ -632,7 +983,6 @@ mod tests {
             matchmaking_sharpness: 1.0,
             min_uniform_edges: 3,
             regularization_strength: 0.01,
-            selection_coverage: 1.0,
             seed: None,
         };
 
@@ -669,7 +1019,6 @@ mod tests {
             matchmaking_sharpness: 1.0,
             min_uniform_edges: 3,
             regularization_strength: 0.01,
-            selection_coverage: 1.0,
             seed: None,
         };
         let _ = RankingEngine::new(&[1, 2, 1], config);
@@ -683,21 +1032,6 @@ mod tests {
             matchmaking_sharpness: 1.0,
             min_uniform_edges: 3,
             regularization_strength: 0.0,
-            selection_coverage: 1.0,
-            seed: None,
-        };
-        let _ = RankingEngine::new(&[1, 2], config);
-    }
-
-    #[test]
-    #[should_panic(expected = "selection_coverage")]
-    fn test_engine_rejects_negative_selection_coverage() {
-        let config = EngineConfig {
-            judgement_distribution: JudgementDistribution::TopHeavy,
-            matchmaking_sharpness: 1.0,
-            min_uniform_edges: 2,
-            regularization_strength: 0.01,
-            selection_coverage: -0.5,
             seed: None,
         };
         let _ = RankingEngine::new(&[1, 2], config);
@@ -710,13 +1044,12 @@ mod tests {
             matchmaking_sharpness: 1.0,
             min_uniform_edges: 3,
             regularization_strength: 0.01,
-            selection_coverage: 1.0,
             seed: None,
         };
         let mut engine = RankingEngine::new(&[10, 20], config);
         engine.record_edges(&[
-            Edge { slot1: 0, slot2: 1, item1: 10, item2: 20, category_probs: [0.9, 0.1], judge_id: 0, weight: 3.0 },
-            Edge { slot1: 0, slot2: 1, item1: 10, item2: 20, category_probs: [0.1, 0.9], judge_id: 0, weight: 0.5 },
+            Edge { slot1: 0, slot2: 1, item1: 10, item2: 20, category_probs: [0.9, 0.1], judge_id: 0, criterion_id: 0, weight: 3.0 },
+            Edge { slot1: 0, slot2: 1, item1: 10, item2: 20, category_probs: [0.1, 0.9], judge_id: 0, criterion_id: 0, weight: 0.5 },
         ]);
         engine.update_current_ratings();
         let ratings = engine.current_ratings();
@@ -741,7 +1074,6 @@ mod tests {
                 matchmaking_sharpness: 2.0,
                 min_uniform_edges: 2,
                 regularization_strength: 0.01,
-                selection_coverage: 1.0,
                 seed: Some(12345),
             };
             let mut engine = RankingEngine::new(&item_ids, config);
@@ -793,5 +1125,221 @@ mod tests {
             assert_eq!(unique, 60, "batch_size={batch_size} produced duplicate cold-start pairs");
             assert_eq!(pairs_a, pairs_b, "batch_size={batch_size} was not reproducible");
         }
+    }
+
+    #[test]
+    fn test_engine_top_heavy_dopt_pairs_after_update_from_scoring() {
+        use crate::scoring::run_scoring;
+        use crate::types::JudgeInfo;
+
+        let item_ids: Vec<i64> = (100..130).collect();
+        let config = EngineConfig {
+            judgement_distribution: JudgementDistribution::TopHeavy,
+            matchmaking_sharpness: 2.0,
+            min_uniform_edges: 2,
+            regularization_strength: 0.01,
+            seed: Some(77),
+        };
+        let mut engine = RankingEngine::new(&item_ids, config);
+
+        // Cold-start stage (2 edges/item = 30 pairs).
+        let cold_pairs = engine.generate_pairs(item_ids.len());
+        let cold_edges: Vec<Edge> = cold_pairs
+            .iter()
+            .map(|&(a, b)| {
+                let p = 1.0 / (1.0 + ((b - a) as f64 * 0.2).exp());
+                Edge::new(a, b, [p, 1.0 - p], 0)
+            })
+            .collect();
+        engine.record_edges(&cold_edges);
+        assert_eq!(engine.effective_distribution(), JudgementDistribution::TopHeavy);
+
+        let opts = ScoringOptions {
+            confidence_level: 0.95,
+            selection_sharpness: Some(0.7),
+            selection_top_k: 5,
+            selection_cutoff: 0.0005,
+            selection_draws: 500,
+            selection_seed: 1,
+            regularization_strength: 0.01,
+            prior_tau2: 10.0,
+            bias_prior_tau2: 2.0,
+            bias_prior_logit: 0.0,
+        };
+        let judge_info = JudgeInfo { judge_ids: vec![0], logprobs_mode: true };
+        let scored = run_scoring(&item_ids, &engine.completed_edges, &opts, &judge_info);
+        engine.update_from_scoring(&scored, &opts);
+
+        // Top-heavy pair generation is deterministic and returns caller IDs.
+        let batch_a = engine.generate_pairs(25);
+        let batch_b = engine.generate_pairs(25);
+        assert_eq!(batch_a.len(), 25);
+        assert_eq!(batch_a, batch_b);
+        for &(a, b) in &batch_a {
+            assert_ne!(a, b);
+            assert!(item_ids.contains(&a) && item_ids.contains(&b));
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "update_from_scoring")]
+    fn test_engine_top_heavy_pairs_panics_without_update_from_scoring() {
+        let item_ids: Vec<i64> = vec![1, 2, 3, 4];
+        let config = EngineConfig {
+            judgement_distribution: JudgementDistribution::TopHeavy,
+            matchmaking_sharpness: 1.0,
+            min_uniform_edges: 1,
+            regularization_strength: 0.01,
+            seed: Some(1),
+        };
+        let mut engine = RankingEngine::new(&item_ids, config);
+        engine.record_edges(&[
+            make_input(1, 2, 0.7),
+            make_input(3, 4, 0.7),
+        ]);
+        assert_eq!(engine.effective_distribution(), JudgementDistribution::TopHeavy);
+        let _ = engine.generate_pairs(2);
+    }
+
+    #[test]
+    fn test_engine_top_heavy_dopt_lineups_after_update_from_scoring() {
+        use crate::lineup::{lineup_verdict_to_edges, LineupVerdict};
+        use crate::scoring::run_scoring;
+        use crate::types::JudgeInfo;
+
+        let item_ids: Vec<i64> = (100..130).collect();
+        let config = EngineConfig {
+            judgement_distribution: JudgementDistribution::TopHeavy,
+            matchmaking_sharpness: 2.0,
+            min_uniform_edges: 2,
+            regularization_strength: 0.01,
+            seed: Some(77),
+        };
+        let mut engine = RankingEngine::new(&item_ids, config);
+
+        // Cold-start stage (10 three-way lineups = 2 edges/item).
+        let cold_lineups = engine.generate_lineups(10, 3);
+        for lineup in &cold_lineups {
+            let mut order: Vec<usize> = (0..3).collect();
+            order.sort_by_key(|&i| lineup[i]);
+            let verdict = LineupVerdict { ranking: order, place_probs: vec![0.75, 0.75] };
+            let edges = lineup_verdict_to_edges(lineup, &verdict, 0);
+            engine.record_edges(&edges);
+            engine.record_lineup(lineup, JudgementSlot { judge_id: 0, criterion_id: 0 });
+        }
+        assert_eq!(engine.effective_distribution(), JudgementDistribution::TopHeavy);
+        assert_eq!(engine.completed_lineups().len(), 10);
+
+        let opts = ScoringOptions {
+            confidence_level: 0.95,
+            selection_sharpness: Some(0.7),
+            selection_top_k: 5,
+            selection_cutoff: 0.0005,
+            selection_draws: 500,
+            selection_seed: 1,
+            regularization_strength: 0.01,
+            prior_tau2: 10.0,
+            bias_prior_tau2: 2.0,
+            bias_prior_logit: 0.0,
+        };
+        let judge_info = JudgeInfo { judge_ids: vec![0], logprobs_mode: true };
+        let scored = run_scoring(&item_ids, &engine.completed_edges, &opts, &judge_info);
+        engine.update_from_scoring(&scored, &opts);
+
+        let batch_a = engine.generate_lineups(15, 3);
+        let batch_b = engine.generate_lineups(15, 3);
+        assert_eq!(batch_a.len(), 15);
+        assert_eq!(batch_a, batch_b);
+        for l in &batch_a {
+            assert_eq!(l.len(), 3);
+            assert!(l[0] != l[1] && l[0] != l[2] && l[1] != l[2]);
+            assert!(l.iter().all(|id| item_ids.contains(id)));
+            assert!(
+                !cold_lineups.contains(l),
+                "already-judged ordered lineup {l:?} must not repeat while fresh lineups exist"
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "update_from_scoring")]
+    fn test_engine_top_heavy_lineups_panics_without_update_from_scoring() {
+        let item_ids: Vec<i64> = vec![1, 2, 3, 4];
+        let config = EngineConfig {
+            judgement_distribution: JudgementDistribution::TopHeavy,
+            matchmaking_sharpness: 1.0,
+            min_uniform_edges: 1,
+            regularization_strength: 0.01,
+            seed: Some(1),
+        };
+        let mut engine = RankingEngine::new(&item_ids, config);
+        engine.record_edges(&[
+            make_input(1, 2, 0.7),
+            make_input(3, 4, 0.7),
+        ]);
+        assert_eq!(engine.effective_distribution(), JudgementDistribution::TopHeavy);
+        let _ = engine.generate_lineups(2, 3);
+    }
+
+    #[test]
+    fn test_engine_failed_judgements_are_skipped_without_adding_edges() {
+        use crate::scoring::run_scoring;
+        use crate::types::JudgeInfo;
+
+        let item_ids: Vec<i64> = (100..120).collect();
+        let config = EngineConfig {
+            judgement_distribution: JudgementDistribution::TopHeavy,
+            matchmaking_sharpness: 1.0,
+            min_uniform_edges: 2,
+            regularization_strength: 0.01,
+            seed: Some(5),
+        };
+        let mut engine = RankingEngine::new(&item_ids, config);
+
+        let cold_pairs = engine.generate_pairs(item_ids.len());
+        let cold_edges: Vec<Edge> = cold_pairs
+            .iter()
+            .map(|&(a, b)| Edge::new(a, b, [0.6, 0.4], 10))
+            .collect();
+        engine.record_edges(&cold_edges);
+
+        let opts = ScoringOptions {
+            confidence_level: 0.95,
+            selection_sharpness: Some(0.7),
+            selection_top_k: 3,
+            selection_cutoff: 0.0,
+            selection_draws: 500,
+            selection_seed: 1,
+            regularization_strength: 0.01,
+            prior_tau2: 10.0,
+            bias_prior_tau2: 2.0,
+            bias_prior_logit: 0.0,
+        };
+        // Judge 99 is a retired weight-0 judge; only judge 10 receives slots.
+        let judge_info = JudgeInfo { judge_ids: vec![10, 99], logprobs_mode: true };
+        let scored = run_scoring(&item_ids, &engine.completed_edges, &opts, &judge_info);
+        engine.update_from_scoring(&scored, &opts);
+
+        let slot10 = JudgementSlot { judge_id: 10, criterion_id: 0 };
+        let first_pick = engine.generate_pairs_for_slots(&[slot10])[0];
+        let edges_before = engine.completed_edge_count();
+        engine.record_failed_judgement(&[first_pick.0, first_pick.1], slot10);
+        assert_eq!(engine.completed_edge_count(), edges_before, "failed judgement must not add an edge");
+
+        let next_batch = engine.generate_pairs_for_slots(&[slot10; 10]);
+        assert!(
+            !next_batch.contains(&first_pick),
+            "failed ordered pair {first_pick:?} must not be retried by the same active judge"
+        );
+
+        // Same check for 3-way lineups.
+        let first_lineup = engine.generate_lineups_for_slots(&[slot10], 3).pop().unwrap();
+        engine.record_failed_judgement(&first_lineup, slot10);
+        assert_eq!(engine.completed_edge_count(), edges_before);
+        let next_lineups = engine.generate_lineups_for_slots(&[slot10; 10], 3);
+        assert!(
+            !next_lineups.contains(&first_lineup),
+            "failed ordered lineup {first_lineup:?} must not be retried by the same active judge"
+        );
     }
 }

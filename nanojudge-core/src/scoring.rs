@@ -16,7 +16,7 @@ use crate::types::{
 /// (|absolute error| < 1.5e-7) via `Φ(x) = 0.5·(1 + erf(x/√2))`. That precision
 /// is far beyond what a sampling weight needs, and it keeps the crate
 /// dependency-free.
-fn normal_cdf(x: f64) -> f64 {
+pub(crate) fn normal_cdf(x: f64) -> f64 {
     let sign = if x < 0.0 { -1.0 } else { 1.0 };
     let z = (x / std::f64::consts::SQRT_2).abs();
     let t = 1.0 / (1.0 + 0.327_591_1 * z);
@@ -28,10 +28,10 @@ fn normal_cdf(x: f64) -> f64 {
     0.5 * (1.0 + sign * erf)
 }
 
-/// Output of `compute_selection_weights`: the pairing weights plus the raw
-/// top-k statistic that early stopping reads.
+/// Output of `compute_selection_weights`: the top-k uncertainty weights plus
+/// the raw top-k statistic that early stopping reads.
 struct SelectionWeightsOutput {
-    /// Sharpened, cutoff-filtered, coverage-pulled pairing weights.
+    /// Sharpened, cutoff-filtered top-k uncertainty weights.
     weights: Vec<f64>,
     /// ln P(every item sits on its posterior-favored side of the top-k
     /// boundary): the sum over all items of ln(max(A, 1−A)), where `A` is the
@@ -47,32 +47,18 @@ struct SelectionWeightsOutput {
 /// For each item, `A` is its chance of being in the top `selection_top_k`
 /// when every item's strength is drawn independently from its posterior
 /// `N(mean, std²)` and the whole field is ranked (see
-/// `top_k_probabilities`). The base weight is the uncertainty ratio
+/// `top_k_probabilities`). The weight is the uncertainty ratio
 /// `min(A, 1−A) / max(A, 1−A)`: 1 when the item is as likely in the top k as
 /// out of it, decaying toward 0 as it resolves confidently onto either side —
 /// raised to `selection_sharpness` (lower = flatter = more exploration). Items
 /// whose ratio is below `selection_cutoff` are dropped to 0, except the two
-/// highest-ratio items, which are always kept so the pairing layer can always
-/// draw two distinct contenders.
-///
-/// The base weight is then divided by `edge_counts^selection_coverage` — a
-/// proportional-fair coverage pull that drives each item's cumulative edge
-/// count toward its ratio-implied share (`selection_coverage = 0` disables it, `1`
-/// is standard proportional-fair). `edge_counts` uses the current cumulative
-/// counts, so a resolved item (ratio → 0) sheds its weight rather than carrying
-/// stale "owed" edges.
-///
-/// Weights are returned unnormalized; the pairing layer normalizes by its
-/// running total.
-#[allow(clippy::too_many_arguments)]
+/// highest-ratio items, which are always kept.
 fn compute_selection_weights(
     means: &[f64],
     stds: &[f64],
-    edge_counts: &[usize],
     selection_sharpness: f64,
     selection_top_k: usize,
     selection_cutoff: f64,
-    selection_coverage: f64,
     selection_draws: usize,
     selection_seed: u64,
 ) -> SelectionWeightsOutput {
@@ -112,17 +98,11 @@ fn compute_selection_weights(
 
     let mut weights: Vec<f64> = (0..n)
         .map(|i| {
-            let base = if ratios[i] >= selection_cutoff || kept[i] {
+            if ratios[i] >= selection_cutoff || kept[i] {
                 ratios[i].powf(selection_sharpness)
             } else {
                 0.0
-            };
-            // Proportional-fair coverage: divide by edge_count^selection_coverage. Guard
-            // the denominator at 1 so an item with no edges does not blow up
-            // (the uniform stage guarantees >= min_uniform_edges before these
-            // weights are actually used for pairing).
-            let served = (edge_counts[i] as f64).max(1.0);
-            base / served.powf(selection_coverage)
+            }
         })
         .collect();
 
@@ -386,25 +366,20 @@ fn build_scoring_result(
         .collect();
     rankings.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
 
-    // Per-item and per-judge edge counts.
-    let mut edges_per_item = vec![0usize; num_items];
+    // Per-judge edge counts.
     let mut edges_per_judge = vec![0usize; num_judges];
-    for &(i, j, _, k, _, _, _) in indexed {
-        edges_per_item[i] += 1;
-        edges_per_item[j] += 1;
+    for &(_, _, _, k, _, _, _) in indexed {
         edges_per_judge[k] += 1;
     }
 
-    // Selection weights from each item's posterior summary (mean, std).
+    // Selection weights and partition confidence from each item's posterior summary.
     let selection = options.selection_sharpness.map(|sharpness| {
         compute_selection_weights(
             &fit.means,
             &fit.stds,
-            &edges_per_item,
             sharpness,
             options.selection_top_k,
             options.selection_cutoff,
-            options.selection_coverage,
             options.selection_draws,
             options.selection_seed,
         )
@@ -492,8 +467,8 @@ mod tests {
     /// code's 50/50 coin flip achieves this naturally.
     fn make_pair(id1: i64, id2: i64, prob: f64) -> [Edge; 2] {
         [
-            Edge { slot1: 0, slot2: 1, item1: id1, item2: id2, category_probs: dist(prob), judge_id: 42, weight: 1.0 },
-            Edge { slot1: 0, slot2: 1, item1: id2, item2: id1, category_probs: dist(1.0 - prob), judge_id: 42, weight: 1.0 },
+            Edge { slot1: 0, slot2: 1, item1: id1, item2: id2, category_probs: dist(prob), judge_id: 42, criterion_id: 0, weight: 1.0 },
+            Edge { slot1: 0, slot2: 1, item1: id2, item2: id1, category_probs: dist(1.0 - prob), judge_id: 42, criterion_id: 0, weight: 1.0 },
         ]
     }
 
@@ -503,7 +478,6 @@ mod tests {
             selection_sharpness: None,
             selection_top_k: 1,
             selection_cutoff: 0.05,
-            selection_coverage: 0.0,
             selection_draws: 1000,
             selection_seed: 7,
             regularization_strength: 0.01,
@@ -685,7 +659,7 @@ mod tests {
     fn test_scoring_unknown_id_panics() {
         let item_ids = vec![1, 2, 3];
         let edges = vec![
-            Edge { slot1: 0, slot2: 1, item1: 1, item2: 99, category_probs: dist(0.8), judge_id: 42, weight: 1.0 },
+            Edge { slot1: 0, slot2: 1, item1: 1, item2: 99, category_probs: dist(0.8), judge_id: 42, criterion_id: 0, weight: 1.0 },
         ];
 
         let ji = single_judge_info();
@@ -717,12 +691,12 @@ mod tests {
         let judge_b = 222;
 
         let edges = vec![
-            Edge { slot1: 0, slot2: 1, item1: 100, item2: 200, category_probs: dist(0.9), judge_id: judge_a, weight: 1.0 },
-            Edge { slot1: 0, slot2: 1, item1: 200, item2: 100, category_probs: dist(0.1), judge_id: judge_a, weight: 1.0 },
-            Edge { slot1: 0, slot2: 1, item1: 100, item2: 300, category_probs: dist(0.8), judge_id: judge_b, weight: 1.0 },
-            Edge { slot1: 0, slot2: 1, item1: 300, item2: 100, category_probs: dist(0.2), judge_id: judge_b, weight: 1.0 },
-            Edge { slot1: 0, slot2: 1, item1: 200, item2: 300, category_probs: dist(0.7), judge_id: judge_a, weight: 1.0 },
-            Edge { slot1: 0, slot2: 1, item1: 300, item2: 200, category_probs: dist(0.3), judge_id: judge_b, weight: 1.0 },
+            Edge { slot1: 0, slot2: 1, item1: 100, item2: 200, category_probs: dist(0.9), judge_id: judge_a, criterion_id: 0, weight: 1.0 },
+            Edge { slot1: 0, slot2: 1, item1: 200, item2: 100, category_probs: dist(0.1), judge_id: judge_a, criterion_id: 0, weight: 1.0 },
+            Edge { slot1: 0, slot2: 1, item1: 100, item2: 300, category_probs: dist(0.8), judge_id: judge_b, criterion_id: 0, weight: 1.0 },
+            Edge { slot1: 0, slot2: 1, item1: 300, item2: 100, category_probs: dist(0.2), judge_id: judge_b, criterion_id: 0, weight: 1.0 },
+            Edge { slot1: 0, slot2: 1, item1: 200, item2: 300, category_probs: dist(0.7), judge_id: judge_a, criterion_id: 0, weight: 1.0 },
+            Edge { slot1: 0, slot2: 1, item1: 300, item2: 200, category_probs: dist(0.3), judge_id: judge_b, criterion_id: 0, weight: 1.0 },
         ];
 
         let ji = JudgeInfo {
@@ -764,10 +738,10 @@ mod tests {
         let judge_b = 222;
 
         let edges = vec![
-            Edge { slot1: 0, slot2: 1, item1: 100, item2: 200, category_probs: dist(0.9), judge_id: judge_a, weight: 1.0 },
-            Edge { slot1: 0, slot2: 1, item1: 200, item2: 100, category_probs: dist(0.1), judge_id: judge_a, weight: 1.0 },
-            Edge { slot1: 0, slot2: 1, item1: 100, item2: 300, category_probs: dist(0.8), judge_id: judge_b, weight: 1.0 },
-            Edge { slot1: 0, slot2: 1, item1: 300, item2: 100, category_probs: dist(0.2), judge_id: judge_b, weight: 1.0 },
+            Edge { slot1: 0, slot2: 1, item1: 100, item2: 200, category_probs: dist(0.9), judge_id: judge_a, criterion_id: 0, weight: 1.0 },
+            Edge { slot1: 0, slot2: 1, item1: 200, item2: 100, category_probs: dist(0.1), judge_id: judge_a, criterion_id: 0, weight: 1.0 },
+            Edge { slot1: 0, slot2: 1, item1: 100, item2: 300, category_probs: dist(0.8), judge_id: judge_b, criterion_id: 0, weight: 1.0 },
+            Edge { slot1: 0, slot2: 1, item1: 300, item2: 100, category_probs: dist(0.2), judge_id: judge_b, criterion_id: 0, weight: 1.0 },
         ];
 
         let ji = JudgeInfo {
@@ -855,9 +829,8 @@ mod tests {
         // resolved.
         let means = vec![1.0, 0.0, -1.0];
         let stds = vec![1.0, 1.0, 1.0];
-        let edges = vec![5, 5, 5];
         assert_eq!(top_k_probabilities(&means, &stds, 3, 100, 1), vec![1.0, 1.0, 1.0]);
-        let out = compute_selection_weights(&means, &stds, &edges, 1.0, 3, 0.0, 0.0, 100, 1);
+        let out = compute_selection_weights(&means, &stds, 1.0, 3, 0.0, 100, 1);
         assert_eq!(out.weights, vec![1.0, 1.0, 1.0]);
         assert_eq!(out.partition_log_confidence, 0.0);
     }
@@ -869,9 +842,8 @@ mod tests {
         // Selection must remain defined.
         let means = vec![3.0, 2.0, 1.0];
         let stds = vec![0.0, 0.0, 0.0];
-        let edges = vec![10, 10, 10];
 
-        let out = compute_selection_weights(&means, &stds, &edges, 1.0, 1, 0.0, 0.0, 50, 9);
+        let out = compute_selection_weights(&means, &stds, 1.0, 1, 0.0, 50, 9);
 
         assert_eq!(out.weights, vec![1.0, 1.0, 1.0]);
         assert_eq!(out.partition_log_confidence, 0.0);
@@ -884,9 +856,8 @@ mod tests {
         // and 6th items, which contest that boundary.
         let means: Vec<f64> = (0..10).map(|i| (9 - i) as f64).collect();
         let stds = vec![0.5; 10];
-        let edges = vec![10; 10];
         let heaviest_two = |top_k: usize| {
-            let weights = compute_selection_weights(&means, &stds, &edges, 1.0, top_k, 0.0, 0.0, 2000, 17).weights;
+            let weights = compute_selection_weights(&means, &stds, 1.0, top_k, 0.0, 2000, 17).weights;
             let mut order: Vec<usize> = (0..10).collect();
             order.sort_by(|&a, &b| weights[b].total_cmp(&weights[a]));
             let mut top = vec![order[0], order[1]];
@@ -903,8 +874,7 @@ mod tests {
         // flip for it, and weight falls with distance behind them.
         let means = vec![2.0, 1.9, 1.0, 0.0];
         let stds = vec![0.5, 0.5, 0.5, 0.5];
-        let edges = vec![10, 10, 10, 10];
-        let w = compute_selection_weights(&means, &stds, &edges, 1.0, 1, 0.0, 0.0, 4000, 23).weights;
+        let w = compute_selection_weights(&means, &stds, 1.0, 1, 0.0, 4000, 23).weights;
         assert!(w[0] > w[2] && w[1] > w[2] && w[2] > w[3], "got {w:?}");
         assert!(w[3] > 0.0, "a distant item keeps a small positive weight");
     }
@@ -913,8 +883,7 @@ mod tests {
     fn test_selection_cutoff_drops_all_but_the_two_highest_ratios() {
         let means = vec![2.0, 1.9, 1.0, 0.0];
         let stds = vec![0.5, 0.5, 0.5, 0.5];
-        let edges = vec![10, 10, 10, 10];
-        let w = compute_selection_weights(&means, &stds, &edges, 1.0, 1, 0.99, 0.0, 4000, 23).weights;
+        let w = compute_selection_weights(&means, &stds, 1.0, 1, 0.99, 4000, 23).weights;
         assert!(w[0] > 0.0 && w[1] > 0.0, "the two highest ratios are always kept: {w:?}");
         assert_eq!(w[2], 0.0);
         assert_eq!(w[3], 0.0);
@@ -924,9 +893,8 @@ mod tests {
     fn test_partition_log_confidence_sums_every_items_side_probability() {
         let means = vec![2.0, 1.2, 1.0, 0.0, -1.0];
         let stds = vec![0.4, 0.5, 0.6, 0.5, 0.4];
-        let edges = vec![10; 5];
         let (top_k, draws, seed) = (2, 500, 31);
-        let out = compute_selection_weights(&means, &stds, &edges, 1.0, top_k, 0.0, 0.0, draws, seed);
+        let out = compute_selection_weights(&means, &stds, 1.0, top_k, 0.0, draws, seed);
         let expected: f64 = top_k_probabilities(&means, &stds, top_k, draws, seed)
             .iter()
             .map(|&above| above.max(1.0 - above).ln())
@@ -941,8 +909,7 @@ mod tests {
         // top 1 with chance exactly 0.5, and both count — nobody is exempt.
         let means = vec![1.0, 1.0];
         let stds = vec![0.0, 0.0];
-        let edges = vec![10, 10];
-        let out = compute_selection_weights(&means, &stds, &edges, 1.0, 1, 0.0, 0.0, 20, 1);
+        let out = compute_selection_weights(&means, &stds, 1.0, 1, 0.0, 20, 1);
         assert!((out.partition_log_confidence - 2.0 * 0.5f64.ln()).abs() < 1e-12);
     }
 
@@ -951,9 +918,8 @@ mod tests {
         // Same means; tighter posteriors leave less doubt about who is in the
         // top 2.
         let means = vec![3.0, 2.0, 1.0, 0.0];
-        let edges = vec![10; 4];
-        let loose = compute_selection_weights(&means, &[1.0; 4], &edges, 1.0, 2, 0.0, 0.0, 2000, 13);
-        let tight = compute_selection_weights(&means, &[0.1; 4], &edges, 1.0, 2, 0.0, 0.0, 2000, 13);
+        let loose = compute_selection_weights(&means, &[1.0; 4], 1.0, 2, 0.0, 2000, 13);
+        let tight = compute_selection_weights(&means, &[0.1; 4], 1.0, 2, 0.0, 2000, 13);
         assert!(tight.partition_log_confidence > loose.partition_log_confidence);
         assert!(tight.partition_log_confidence > 0.999f64.ln());
     }
@@ -963,8 +929,7 @@ mod tests {
     fn test_selection_top_k_beyond_item_count_panics() {
         let means = vec![2.0, 1.0, 0.0];
         let stds = vec![0.5, 0.5, 0.5];
-        let edges = vec![10, 10, 10];
-        compute_selection_weights(&means, &stds, &edges, 1.0, 4, 0.0, 0.0, 100, 1);
+        compute_selection_weights(&means, &stds, 1.0, 4, 0.0, 100, 1);
     }
 
     #[test]
@@ -972,8 +937,7 @@ mod tests {
     fn test_selection_top_k_zero_panics() {
         let means = vec![2.0, 1.0, 0.0];
         let stds = vec![0.5, 0.5, 0.5];
-        let edges = vec![10, 10, 10];
-        compute_selection_weights(&means, &stds, &edges, 1.0, 0, 0.0, 0.0, 100, 1);
+        compute_selection_weights(&means, &stds, 1.0, 0, 0.0, 100, 1);
     }
 
     #[test]
@@ -981,8 +945,7 @@ mod tests {
     fn test_selection_draws_zero_panics() {
         let means = vec![2.0, 1.0, 0.0];
         let stds = vec![0.5, 0.5, 0.5];
-        let edges = vec![10, 10, 10];
-        compute_selection_weights(&means, &stds, &edges, 1.0, 1, 0.0, 0.0, 0, 1);
+        compute_selection_weights(&means, &stds, 1.0, 1, 0.0, 0, 1);
     }
 
     #[test]
@@ -990,37 +953,12 @@ mod tests {
         // Lower sharpness compresses the contender-to-tail ratio.
         let means = vec![1.0, 0.8, -1.0];
         let stds = vec![1.0, 1.0, 1.0];
-        let edges = vec![10, 10, 10];
-        let sharp = compute_selection_weights(&means, &stds, &edges, 1.0, 1, 0.0, 0.0, 2000, 3).weights;
-        let soft = compute_selection_weights(&means, &stds, &edges, 0.5, 1, 0.0, 0.0, 2000, 3).weights;
+        let sharp = compute_selection_weights(&means, &stds, 1.0, 1, 0.0, 2000, 3).weights;
+        let soft = compute_selection_weights(&means, &stds, 0.5, 1, 0.0, 2000, 3).weights;
         let ratio_sharp = sharp[0] / sharp[2];
         let ratio_soft = soft[0] / soft[2];
         assert!(ratio_sharp > 1.0);
         assert!(ratio_soft < ratio_sharp, "lower sharpness should flatten the ratio");
-    }
-
-    #[test]
-    fn test_compute_selection_weights_coverage_pull() {
-        // Two identical point masses (each exactly a coin flip for first
-        // place, so identical ratios), but one has been accumulated far more.
-        // With coverage = 0 their weights match; with coverage > 0 the
-        // under-accumulated item is boosted above the over-accumulated one.
-        let means = vec![1.0, 1.0];
-        let stds = vec![0.0, 0.0];
-        let edges = vec![2, 50]; // item 0 under-served, item 1 over-served
-
-        let no_pull = compute_selection_weights(&means, &stds, &edges, 1.0, 1, 0.0, 0.0, 20, 1).weights;
-        assert!((no_pull[0] - no_pull[1]).abs() < 1e-12, "coverage 0 should ignore edges");
-
-        let pull = compute_selection_weights(&means, &stds, &edges, 1.0, 1, 0.0, 1.0, 20, 1).weights;
-        assert!(
-            pull[0] > pull[1],
-            "under-served item should outweigh over-served one under coverage pull: {} vs {}",
-            pull[0], pull[1]
-        );
-        // Proportional-fair (coverage 1): weight ratio should be the inverse edge
-        // ratio, i.e. 50/2 = 25.
-        assert!(((pull[0] / pull[1]) - 25.0).abs() < 1e-6);
     }
 
     #[test]

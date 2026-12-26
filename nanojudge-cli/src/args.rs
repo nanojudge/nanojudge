@@ -100,9 +100,9 @@ pub struct ConfigArgs {
     pub selection_sharpness: Option<f64>,
 
     /// How many top places top-heavy selection aims to settle: judgements go
-    /// to the items whose place in or out of the top k is still uncertain. 1
-    /// aims at first place; 10 is right for "find the top ten, order within
-    /// them doesn't matter". Must be >= 1 and <= number of items. Default: 1.
+    /// to items contesting the top-k boundary and resolving ordering within
+    /// the top k. 1 aims at first place; 10 focuses on identifying and
+    /// ordering the top ten. Must be >= 1 and <= number of items. Default: 1.
     /// Only used with top-heavy.
     #[arg(long)]
     pub selection_top_k: Option<usize>,
@@ -115,19 +115,12 @@ pub struct ConfigArgs {
     pub selection_draws: Option<usize>,
 
     /// Top-heavy selection cutoff: an item needs at least this uncertainty
-    /// ratio to stay a candidate; items below are dropped (the two highest are
-    /// always kept). In [0, 1); 0 disables the cutoff. Default: 0 (no cutoff —
-    /// sharpness does the shaping). Only used with top-heavy.
+    /// ratio to stay a candidate; items below are dropped (falling back to a
+    /// top pool if every item clears the cutoff). In [0, 1); 0 disables the
+    /// cutoff. Default: 0 (no cutoff — sharpness does the shaping). Only used
+    /// with top-heavy.
     #[arg(long)]
     pub cutoff: Option<f64>,
-
-    /// Top-heavy coverage pull (proportional-fair). Each item's weight is divided
-    /// by edge-count^coverage, pulling its cumulative edge count toward
-    /// its ratio-implied share. 0 = off, 1 = standard proportional-fair, > 1
-    /// over-corrects toward equal coverage. Must be finite and >= 0. Default: 1.
-    /// Only used with top-heavy.
-    #[arg(long)]
-    pub coverage: Option<f64>,
 
     /// Early stop for top-heavy runs: after each interim fit, end the run once
     /// the probability that every item is on its likelier side of the top-k
@@ -181,8 +174,9 @@ pub struct ConfigArgs {
     #[arg(long)]
     pub matchmaking_sharpness: Option<f64>,
 
-    /// Minimum edges per item before the top-heavy distribution kicks in.
-    /// Must be >= 1. Default: 2.
+    /// Minimum edges per item before top-heavy concentration kicks in.
+    /// Top-heavy always starts by giving every unseen item at least one edge,
+    /// so 0 and 1 behave the same. Default: 2.
     #[arg(long)]
     pub min_uniform_edges: Option<usize>,
 

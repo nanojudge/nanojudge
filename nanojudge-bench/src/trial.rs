@@ -22,7 +22,6 @@ pub struct TrialConfig<'a> {
     pub selection_top_k: Option<usize>,
     pub selection_draws: Option<usize>,
     pub cutoff: Option<f64>,
-    pub coverage: Option<f64>,
     pub stop_confidence: Option<f64>,
     pub min_uniform_edges: Option<usize>,
     pub judgements_per_refit: Option<usize>,
@@ -175,9 +174,6 @@ pub async fn run(
     }
     if let Some(cutoff) = config.cutoff {
         cmd.arg("--cutoff").arg(cutoff.to_string());
-    }
-    if let Some(coverage) = config.coverage {
-        cmd.arg("--coverage").arg(coverage.to_string());
     }
     if let Some(stop_confidence) = config.stop_confidence {
         cmd.arg("--stop-confidence").arg(stop_confidence.to_string());
