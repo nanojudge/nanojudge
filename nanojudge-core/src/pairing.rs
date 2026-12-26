@@ -2,6 +2,8 @@
 ///
 /// Public functions accept `item_ids: &[i64]` and return `Pair` (i64, i64).
 /// Internal functions use `usize` indices for efficient array indexing.
+use std::collections::{HashMap, HashSet};
+
 use rand::Rng;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
@@ -163,6 +165,7 @@ pub fn generate_uniform_pairings(
     let index_pairs = generate_uniform_pairings_indexed(
         n,
         pairs_count,
+        &[],
         current_ratings,
         current_stds,
         sharpness,
@@ -234,10 +237,121 @@ pub fn generate_top_heavy_pairings(
 // Internal indexed pairing functions (work with usize indices)
 // ---------------------------------------------------------------------------
 
+/// Tracks connected components and previously paired unordered edges during the
+/// cold-start stages (`min_edge_count < 2`).
+///
+/// Without this, pairing nearest ratings after 1 edge per item shatters the
+/// graph into ~N/4 disconnected 4-cycles: every round-1 pair `{u, v}` has
+/// antisymmetric ratings `(+r, -r)`, so sorting by rating places `(u1, u2)`
+/// adjacent at the top and `(v2, v1)` adjacent at the bottom. Merging distinct
+/// components in random visit order connects the graph into a single component
+/// while preserving rating-local matchups and avoiding duplicate pairs.
+struct ColdStartGraph {
+    parent: Vec<usize>,
+    size: Vec<usize>,
+    seen: HashSet<(usize, usize)>,
+}
+
+impl ColdStartGraph {
+    fn new(num_items: usize, existing_edges: &[(usize, usize)], planned_pairs: usize) -> Self {
+        let mut graph = Self {
+            parent: (0..num_items).collect(),
+            size: vec![1; num_items],
+            seen: HashSet::with_capacity(existing_edges.len() + planned_pairs),
+        };
+        for &(a, b) in existing_edges {
+            graph.record_edge(a, b);
+        }
+        graph
+    }
+
+    fn canonical(a: usize, b: usize) -> (usize, usize) {
+        if a < b { (a, b) } else { (b, a) }
+    }
+
+    fn find(&mut self, mut x: usize) -> usize {
+        while self.parent[x] != x {
+            self.parent[x] = self.parent[self.parent[x]];
+            x = self.parent[x];
+        }
+        x
+    }
+
+    fn union_roots(&mut self, ra: usize, rb: usize) -> usize {
+        if ra == rb {
+            return ra;
+        }
+        if self.size[ra] < self.size[rb] {
+            self.parent[ra] = rb;
+            self.size[rb] += self.size[ra];
+            rb
+        } else {
+            self.parent[rb] = ra;
+            self.size[ra] += self.size[rb];
+            ra
+        }
+    }
+
+    fn has_seen(&self, a: usize, b: usize) -> bool {
+        self.seen.contains(&Self::canonical(a, b))
+    }
+
+    fn record_edge(&mut self, a: usize, b: usize) {
+        let ra = self.find(a);
+        let rb = self.find(b);
+        self.union_roots(ra, rb);
+        self.seen.insert(Self::canonical(a, b));
+    }
+
+    /// Record pairing `(u, v)` and keep per-component alive counts in sync so
+    /// callers can check in O(1) whether any alive item lies in another
+    /// component (`comp_alive[root] < alive_count`).
+    fn pair_and_update_alive(
+        &mut self,
+        u: usize,
+        v: usize,
+        comp_alive: &mut HashMap<usize, usize>,
+        alive_count: &mut usize,
+    ) {
+        let ru = self.find(u);
+        let rv = self.find(v);
+        *alive_count -= 2;
+        if ru == rv {
+            let cnt = comp_alive
+                .get_mut(&ru)
+                .expect("alive pair component missing from comp_alive");
+            *cnt = cnt
+                .checked_sub(2)
+                .expect("same-component pair requires at least two alive items");
+            if *cnt == 0 {
+                comp_alive.remove(&ru);
+            }
+        } else {
+            let ca = comp_alive
+                .remove(&ru)
+                .expect("alive item component missing from comp_alive")
+                .checked_sub(1)
+                .expect("component alive count underflow");
+            let cb = comp_alive
+                .remove(&rv)
+                .expect("alive item component missing from comp_alive")
+                .checked_sub(1)
+                .expect("component alive count underflow");
+            let new_root = self.union_roots(ru, rv);
+            let merged = ca + cb;
+            if merged > 0 {
+                comp_alive.insert(new_root, merged);
+            }
+        }
+        self.seen.insert(Self::canonical(u, v));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn generate_uniform_pairings_indexed(
     num_items: usize,
     pairs_count: usize,
+    existing_edges: &[(usize, usize)],
     current_ratings: &[f64],
     current_stds: Option<&[f64]>,
     sharpness: f64,
@@ -257,6 +371,13 @@ pub(crate) fn generate_uniform_pairings_indexed(
     let mut local_first_counts: Vec<usize> = item1_edge_counts.to_vec();
     let mut local_edge_counts: Vec<usize> = edge_counts.to_vec();
 
+    // Only build the cold-start connectivity tracker when still below 2 edges/item.
+    let mut cold_graph = if local_edge_counts.iter().copied().min().unwrap_or(0) < 2 {
+        Some(ColdStartGraph::new(num_items, existing_edges, pairs_count))
+    } else {
+        None
+    };
+
     let judgements_to_include_every_item_once = num_items.div_ceil(2);
     while pairings.len() < pairs_count {
         let iteration_size =
@@ -269,6 +390,7 @@ pub(crate) fn generate_uniform_pairings_indexed(
             sharpness,
             iteration_size,
             &mut pairings,
+            cold_graph.as_mut(),
             rng,
             &mut local_first_counts,
             &mut local_edge_counts,
@@ -298,6 +420,7 @@ fn generate_uniform_iteration(
     sharpness: f64,
     max_pairs: usize,
     pairings: &mut Vec<IndexedPair>,
+    mut cold_graph: Option<&mut ColdStartGraph>,
     rng: &mut impl Rng,
     first_counts: &mut [usize],
     total_edge_counts: &mut [usize],
@@ -305,16 +428,23 @@ fn generate_uniform_iteration(
     // The minimum cumulative incident-edge count determines which matchmaking
     // strategy to use. For pair judgements, one appearance produces one edge:
     //
-    //   0 edges: no complete baseline — pair uniformly at random.
-    //   1 edge:  coarse ratings — pair nearest-strength neighbours.
+    //   0 edges: no complete baseline — pair randomly across components.
+    //   1 edge:  coarse ratings — pair nearest rating neighbours across
+    //            distinct components so the graph connects without 4-cycles.
     //   2+ edges: richer ratings — use info-gain matchmaking.
     let min_edge_count = total_edge_counts.iter().copied().min().unwrap_or(0);
     let slots = max_pairs.saturating_mul(2).min(num_items);
     let pool = least_edge_count_pool(total_edge_counts, slots, rng);
     let mut unoriented: Vec<(usize, usize)> = if min_edge_count == 0 {
-        random_pairs(&pool, max_pairs, rng)
+        let graph = cold_graph
+            .as_deref_mut()
+            .expect("cold_graph must exist while min_edge_count < 2");
+        random_pairs(&pool, max_pairs, graph, rng)
     } else if min_edge_count == 1 {
-        nearest_neighbour_pairs(&pool, current_ratings, max_pairs, rng)
+        let graph = cold_graph
+            .as_deref_mut()
+            .expect("cold_graph must exist while min_edge_count < 2");
+        nearest_neighbour_pairs(&pool, current_ratings, max_pairs, graph, rng)
     } else {
         info_gain_pairs(&pool, current_ratings, current_stds, sharpness, max_pairs, rng)
     };
@@ -340,17 +470,33 @@ fn generate_uniform_iteration(
             .collect();
         candidates.shuffle(rng);
         let partner = if min_edge_count == 0 {
-            candidates[0]
+            let graph = cold_graph.expect("cold_graph must exist while min_edge_count < 2");
+            let rl = graph.find(leftover);
+            let chosen = candidates
+                .iter()
+                .copied()
+                .find(|&v| graph.find(v) != rl)
+                .or_else(|| candidates.iter().copied().find(|&v| !graph.has_seen(leftover, v)))
+                .unwrap_or(candidates[0]);
+            graph.record_edge(leftover, chosen);
+            chosen
         } else if min_edge_count == 1 {
-            candidates
-                .into_iter()
-                .min_by(|&a, &b| {
-                    (current_ratings[leftover] - current_ratings[a])
-                        .abs()
-                        .partial_cmp(&(current_ratings[leftover] - current_ratings[b]).abs())
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })
-                .expect("pair completion requires an opponent")
+            let graph = cold_graph.expect("cold_graph must exist while min_edge_count < 2");
+            candidates.sort_by(|&a, &b| {
+                (current_ratings[leftover] - current_ratings[a])
+                    .abs()
+                    .partial_cmp(&(current_ratings[leftover] - current_ratings[b]).abs())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let rl = graph.find(leftover);
+            let chosen = candidates
+                .iter()
+                .copied()
+                .find(|&v| graph.find(v) != rl)
+                .or_else(|| candidates.iter().copied().find(|&v| !graph.has_seen(leftover, v)))
+                .unwrap_or_else(|| *candidates.first().expect("pair completion requires an opponent"));
+            graph.record_edge(leftover, chosen);
+            chosen
         } else {
             let weights: Vec<f64> = candidates
                 .iter()
@@ -395,37 +541,207 @@ fn generate_uniform_iteration(
     }
 }
 
-/// While some items have no edges, pair the selected items at random.
-fn random_pairs(item_pool: &[usize], max_pairs: usize, rng: &mut impl Rng) -> Vec<(usize, usize)> {
+/// While some items have no edges, pair the selected items at random,
+/// preferring distinct connected components and unseen pairs when partial
+/// edges already exist.
+fn random_pairs(
+    item_pool: &[usize],
+    max_pairs: usize,
+    graph: &mut ColdStartGraph,
+    rng: &mut impl Rng,
+) -> Vec<(usize, usize)> {
     let mut order = item_pool.to_vec();
     order.shuffle(rng);
-    order
-        .chunks_exact(2)
-        .take(max_pairs)
-        .map(|c| (c[0], c[1]))
-        .collect()
+    let m = order.len();
+    let mut used = vec![false; m];
+    let mut comp_alive: HashMap<usize, usize> = HashMap::with_capacity(m);
+    for &item in &order {
+        let root = graph.find(item);
+        *comp_alive.entry(root).or_insert(0) += 1;
+    }
+    let mut alive_count = m;
+    let mut pairs = Vec::with_capacity(max_pairs.min(m / 2));
+
+    for i in 0..m {
+        if pairs.len() >= max_pairs || alive_count < 2 {
+            break;
+        }
+        if used[i] {
+            continue;
+        }
+        let u = order[i];
+        let ru = graph.find(u);
+        let want_diff_comp = *comp_alive
+            .get(&ru)
+            .expect("alive item component missing from comp_alive")
+            < alive_count;
+
+        let mut best_diff = None;
+        let mut best_unseen = None;
+        let mut fallback = None;
+        for j in (i + 1)..m {
+            if used[j] {
+                continue;
+            }
+            let v = order[j];
+            if fallback.is_none() {
+                fallback = Some(j);
+            }
+            if want_diff_comp && graph.find(v) != ru {
+                best_diff = Some(j);
+                break;
+            }
+            if !graph.has_seen(u, v) && best_unseen.is_none() {
+                best_unseen = Some(j);
+                if !want_diff_comp {
+                    break;
+                }
+            }
+        }
+
+        if let Some(j) = best_diff.or(best_unseen).or(fallback) {
+            used[i] = true;
+            used[j] = true;
+            let v = order[j];
+            graph.pair_and_update_alive(u, v, &mut comp_alive, &mut alive_count);
+            pairs.push((u, v));
+        }
+    }
+
+    pairs
 }
 
-/// Once every item has an edge, sort by rating and pair adjacent neighbours —
-/// the closest-strength opponent is simply the next item in sorted order.
-/// Shuffle before the stable sort so equal-rated items are ordered randomly
-/// rather than by index.
+/// Once every item has an edge, sort by rating (shuffling first so equal-rated
+/// items break ties randomly) and visit still-unpaired items in random order,
+/// pairing each with its nearest live rating neighbour in a different connected
+/// component.
+///
+/// Merging distinct components prevents the antisymmetric 4-cycle shattering of
+/// linear adjacent pairing and connects all N items into a single component
+/// (a single cycle once every item has degree 2) while keeping matchups
+/// rating-local. Visiting in random order avoids locking top-half and
+/// bottom-half merges into a rigid alternating ladder.
 fn nearest_neighbour_pairs(
     item_pool: &[usize],
     current_ratings: &[f64],
     max_pairs: usize,
+    graph: &mut ColdStartGraph,
     rng: &mut impl Rng,
 ) -> Vec<(usize, usize)> {
-    let mut pool: Vec<(usize, f64)> = item_pool
+    let mut sorted: Vec<(usize, f64)> = item_pool
         .iter()
         .map(|&i| (i, current_ratings[i]))
         .collect();
-    pool.shuffle(rng);
-    pool.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-    pool.chunks_exact(2)
-        .take(max_pairs)
-        .map(|c| (c[0].0, c[1].0))
-        .collect()
+    sorted.shuffle(rng);
+    sorted.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+
+    let m = sorted.len();
+    if m < 2 {
+        return Vec::new();
+    }
+
+    let (mut prev, mut next) = make_live_neighbour_links(m);
+    let mut alive = vec![true; m];
+    let mut comp_alive: HashMap<usize, usize> = HashMap::with_capacity(m);
+    for &(item, _) in &sorted {
+        let root = graph.find(item);
+        *comp_alive.entry(root).or_insert(0) += 1;
+    }
+    let mut alive_count = m;
+
+    let mut visit_order: Vec<usize> = (0..m).collect();
+    visit_order.shuffle(rng);
+
+    let unlink = |pos: usize,
+                  alive: &mut [bool],
+                  prev: &mut [Option<usize>],
+                  next: &mut [Option<usize>]| {
+        alive[pos] = false;
+        let l = prev[pos];
+        let r = next[pos];
+        if let Some(lp) = l {
+            next[lp] = r;
+        }
+        if let Some(rp) = r {
+            prev[rp] = l;
+        }
+    };
+
+    let mut pairs = Vec::with_capacity(max_pairs.min(m / 2));
+    for pos in visit_order {
+        if pairs.len() >= max_pairs || alive_count < 2 {
+            break;
+        }
+        if !alive[pos] {
+            continue;
+        }
+        let mut left = prev[pos];
+        let mut right = next[pos];
+        if left.is_none() && right.is_none() {
+            break;
+        }
+
+        let (u, r_u) = sorted[pos];
+        let ru = graph.find(u);
+        let want_diff_comp = *comp_alive
+            .get(&ru)
+            .expect("alive item component missing from comp_alive")
+            < alive_count;
+
+        let mut best_diff = None;
+        let mut best_unseen = None;
+        let mut best_any = None;
+
+        while left.is_some() || right.is_some() {
+            let cand = match (left, right) {
+                (Some(lp), Some(rp)) => {
+                    let dl = (r_u - sorted[lp].1).abs();
+                    let dr = (r_u - sorted[rp].1).abs();
+                    if dl <= dr {
+                        left = prev[lp];
+                        lp
+                    } else {
+                        right = next[rp];
+                        rp
+                    }
+                }
+                (Some(lp), None) => {
+                    left = prev[lp];
+                    lp
+                }
+                (None, Some(rp)) => {
+                    right = next[rp];
+                    rp
+                }
+                (None, None) => break,
+            };
+
+            let v = sorted[cand].0;
+            if best_any.is_none() {
+                best_any = Some(cand);
+            }
+            if want_diff_comp && graph.find(v) != ru {
+                best_diff = Some(cand);
+                break;
+            }
+            if !graph.has_seen(u, v) && best_unseen.is_none() {
+                best_unseen = Some(cand);
+                if !want_diff_comp {
+                    break;
+                }
+            }
+        }
+
+        if let Some(cand) = best_diff.or(best_unseen).or(best_any) {
+            let v = sorted[cand].0;
+            unlink(pos, &mut alive, &mut prev, &mut next);
+            unlink(cand, &mut alive, &mut prev, &mut next);
+            graph.pair_and_update_alive(u, v, &mut comp_alive, &mut alive_count);
+            pairs.push((u, v));
+        }
+    }
+
+    pairs
 }
 
 /// Once every item has at least two edges, use info-gain matchmaking. Sort by
@@ -1488,7 +1804,7 @@ mod tests {
         let partnerships = |s: u64| -> Vec<(usize, usize)> {
             let mut rng = make_rng(Some(s), crate::seed::SUBSYSTEM_PAIRING);
             let pairs = generate_uniform_pairings_indexed(
-                num_items, num_items / 2, &ratings, None, 1.0, &first_counts, &edges, &mut rng,
+                num_items, num_items / 2, &[], &ratings, None, 1.0, &first_counts, &edges, &mut rng,
             );
             let mut ps: Vec<(usize, usize)> = pairs
                 .into_iter()
@@ -2079,5 +2395,132 @@ mod tests {
             &[10, 10],
             3,
         );
+    }
+
+    fn connected_component_count(n: usize, edges: &[(usize, usize)]) -> usize {
+        let mut graph = ColdStartGraph::new(n, edges, 0);
+        let mut roots = HashSet::new();
+        for i in 0..n {
+            roots.insert(graph.find(i));
+        }
+        roots.len()
+    }
+
+    #[test]
+    fn test_cold_start_one_edge_antisymmetric_ratings_forms_single_component() {
+        // After 1 edge per item, every pair {2i, 2i+1} has antisymmetric BT
+        // ratings (+r_i, -r_i). Linear adjacent pairing pairs (2i, 2i+2) at the
+        // top and (2i+1, 2i+3) at the bottom, shattering the graph into N/4
+        // disconnected 4-cycles. Component-merging nearest-neighbour pairing
+        // must connect all N items into 1 component with zero duplicate edges.
+        let n = 100;
+        let existing: Vec<(usize, usize)> = (0..n / 2).map(|i| (2 * i, 2 * i + 1)).collect();
+        let mut ratings = vec![0.0_f64; n];
+        for i in 0..n / 2 {
+            let r = (i as f64 + 1.0) * 0.05;
+            ratings[2 * i] = r;
+            ratings[2 * i + 1] = -r;
+        }
+        let first_counts: Vec<usize> = (0..n).map(|i| usize::from(i % 2 == 0)).collect();
+        let edge_counts = vec![1usize; n];
+
+        for seed in 0..16 {
+            let mut rng = make_rng(Some(seed), crate::seed::SUBSYSTEM_PAIRING);
+            let round2 = generate_uniform_pairings_indexed(
+                n, n / 2, &existing, &ratings, None, 1.0, &first_counts, &edge_counts, &mut rng,
+            );
+            assert_eq!(round2.len(), n / 2);
+
+            let mut all_edges = existing.clone();
+            all_edges.extend(round2.iter().copied());
+            assert_eq!(
+                connected_component_count(n, &all_edges),
+                1,
+                "seed {seed} left disconnected components after round 2"
+            );
+
+            let unique: HashSet<(usize, usize)> = all_edges
+                .iter()
+                .map(|&(a, b)| if a < b { (a, b) } else { (b, a) })
+                .collect();
+            assert_eq!(unique.len(), all_edges.len(), "seed {seed} produced duplicate cold-start pair");
+        }
+    }
+
+    #[test]
+    fn test_cold_start_one_edge_stays_rating_local() {
+        // Merging distinct components must still pair close ratings rather than
+        // falling back to random matches across the full rating spectrum.
+        let n = 60;
+        let existing: Vec<(usize, usize)> = (0..n / 2).map(|i| (2 * i, 2 * i + 1)).collect();
+        let mut ratings = vec![0.0_f64; n];
+        for i in 0..n / 2 {
+            let r = (i as f64 + 1.0) * 0.5;
+            ratings[2 * i] = r;
+            ratings[2 * i + 1] = -r;
+        }
+        let first_counts = vec![0usize; n];
+        let edge_counts = vec![1usize; n];
+
+        let mut rng = make_rng(Some(42), crate::seed::SUBSYSTEM_PAIRING);
+        let round2 = generate_uniform_pairings_indexed(
+            n, n / 2, &existing, &ratings, None, 1.0, &first_counts, &edge_counts, &mut rng,
+        );
+        let mean_gap: f64 = round2
+            .iter()
+            .map(|&(a, b)| (ratings[a] - ratings[b]).abs())
+            .sum::<f64>()
+            / round2.len() as f64;
+        // Random pairs over [-15, +15] average a gap of ~10.5; rating-local
+        // component-merging keeps the average gap tiny.
+        assert!(mean_gap < 2.0, "expected rating-local round-2 pairs, mean gap was {mean_gap:.2}");
+    }
+
+    #[test]
+    fn test_cold_start_single_shot_two_edges_connects_even_and_odd_n() {
+        // Requesting N pairs in one call (before any refit) runs both min_edge=0
+        // and min_edge=1 inside one call and must produce a single connected
+        // graph with no duplicate pairs for both even and odd item counts.
+        for &n in &[20usize, 21usize] {
+            let ratings = vec![0.0; n];
+            let zeros = vec![0usize; n];
+            let mut rng = make_rng(Some(n as u64), crate::seed::SUBSYSTEM_PAIRING);
+            let pairs = generate_uniform_pairings_indexed(
+                n, n, &[], &ratings, None, 1.0, &zeros, &zeros, &mut rng,
+            );
+            assert_eq!(pairs.len(), n);
+            assert_eq!(connected_component_count(n, &pairs), 1);
+
+            let unique: HashSet<(usize, usize)> = pairs
+                .iter()
+                .map(|&(a, b)| if a < b { (a, b) } else { (b, a) })
+                .collect();
+            assert_eq!(unique.len(), n, "unexpected duplicate pair for n={n}");
+        }
+    }
+
+    #[test]
+    fn test_cold_start_tiny_n_handles_all_seen_pairs_without_panicking() {
+        // With n=2 or n=3 and pre-existing edges covering all pairs, both
+        // min_edge=0 and min_edge=1 (including the odd leftover path) must fall
+        // back cleanly without panicking.
+        for &n in &[2usize, 3usize] {
+            let ratings: Vec<f64> = (0..n).map(|i| i as f64).collect();
+            let existing: Vec<(usize, usize)> = (0..n)
+                .flat_map(|i| ((i + 1)..n).map(move |j| (i, j)))
+                .collect();
+            let first = vec![0usize; n];
+            for edge_val in [0usize, 1usize] {
+                let edges = vec![edge_val; n];
+                let mut rng = make_rng(Some(9), crate::seed::SUBSYSTEM_PAIRING);
+                let pairs = generate_uniform_pairings_indexed(
+                    n, 5, &existing, &ratings, None, 1.0, &first, &edges, &mut rng,
+                );
+                assert_eq!(pairs.len(), 5);
+                for (a, b) in pairs {
+                    assert_ne!(a, b);
+                }
+            }
+        }
     }
 }

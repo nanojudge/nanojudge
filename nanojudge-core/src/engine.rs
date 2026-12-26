@@ -149,16 +149,28 @@ impl RankingEngine {
         let effective_judgement_distribution = self.effective_distribution();
 
         let index_pairs = match effective_judgement_distribution {
-            JudgementDistribution::Uniform => generate_uniform_pairings_indexed(
-                num_items,
-                pairs_count,
-                &self.current_ratings,
-                self.current_stds.as_deref(),
-                self.config.matchmaking_sharpness,
-                &self.item1_edge_counts,
-                &self.edge_counts,
-                &mut self.rng,
-            ),
+            JudgementDistribution::Uniform => {
+                let min_edge_count = self.edge_counts.iter().copied().min().unwrap_or(0);
+                let existing_edges: Vec<(usize, usize)> = if min_edge_count < 2 {
+                    self.completed_edges
+                        .iter()
+                        .map(|e| (self.id_map.to_idx(e.item1), self.id_map.to_idx(e.item2)))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                generate_uniform_pairings_indexed(
+                    num_items,
+                    pairs_count,
+                    &existing_edges,
+                    &self.current_ratings,
+                    self.current_stds.as_deref(),
+                    self.config.matchmaking_sharpness,
+                    &self.item1_edge_counts,
+                    &self.edge_counts,
+                    &mut self.rng,
+                )
+            }
             JudgementDistribution::TopHeavy => {
                 let selection_weights = self.selection_weights.as_ref()
                     .expect("TopHeavy distribution requires selection_weights to be set before generating pairs");
@@ -713,5 +725,73 @@ mod tests {
             "heavier win (w=3.0) should outweigh lighter loss (w=0.5), got {:?}",
             ratings,
         );
+    }
+
+    #[test]
+    fn test_engine_cold_start_connects_graph_across_refits_without_duplicates() {
+        // End-to-end check through RankingEngine: after 1 edge/item and a BT
+        // refit (producing antisymmetric ratings), the second cold-start round
+        // must connect all items into 1 component with no duplicate pairs, and
+        // be reproducible under a fixed seed.
+        let run = |batch_size: usize| -> (usize, usize, Vec<(i64, i64)>) {
+            let n = 60usize;
+            let item_ids: Vec<i64> = (1000..1000 + n as i64).collect();
+            let config = EngineConfig {
+                judgement_distribution: JudgementDistribution::TopHeavy,
+                matchmaking_sharpness: 2.0,
+                min_uniform_edges: 2,
+                regularization_strength: 0.01,
+                selection_coverage: 1.0,
+                seed: Some(12345),
+            };
+            let mut engine = RankingEngine::new(&item_ids, config);
+            let mut all_pairs = Vec::new();
+
+            while all_pairs.len() < n {
+                let take = (n - all_pairs.len()).min(batch_size);
+                let pairs = engine.generate_pairs(take);
+                let edges: Vec<Edge> = pairs
+                    .iter()
+                    .map(|&(a, b)| {
+                        let p = 1.0 / (1.0 + ((b - a) as f64 * 0.08).exp());
+                        make_input(a, b, p)
+                    })
+                    .collect();
+                engine.record_edges(&edges);
+                engine.update_current_ratings();
+                all_pairs.extend(pairs);
+            }
+
+            // Count connected components over all_pairs.
+            let mut parent: Vec<usize> = (0..n).collect();
+            let find = |p: &mut [usize], mut x: usize| {
+                while p[x] != x {
+                    p[x] = p[p[x]];
+                    x = p[x];
+                }
+                x
+            };
+            let mut unique = std::collections::HashSet::new();
+            for &(a, b) in &all_pairs {
+                let ia = (a - 1000) as usize;
+                let ib = (b - 1000) as usize;
+                let ra = find(&mut parent, ia);
+                let rb = find(&mut parent, ib);
+                parent[ra] = rb;
+                unique.insert((ia.min(ib), ia.max(ib)));
+            }
+            let roots: std::collections::HashSet<usize> =
+                (0..n).map(|i| find(&mut parent, i)).collect();
+            (roots.len(), unique.len(), all_pairs)
+        };
+
+        // Full half-round (refit right at 1 edge/item) and partial batches.
+        for &batch_size in &[30usize, 15usize, 60usize] {
+            let (comps, unique, pairs_a) = run(batch_size);
+            let (_, _, pairs_b) = run(batch_size);
+            assert_eq!(comps, 1, "batch_size={batch_size} left {comps} components");
+            assert_eq!(unique, 60, "batch_size={batch_size} produced duplicate cold-start pairs");
+            assert_eq!(pairs_a, pairs_b, "batch_size={batch_size} was not reproducible");
+        }
     }
 }
