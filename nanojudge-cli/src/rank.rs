@@ -2166,13 +2166,15 @@ async fn run_pairwise_judgements(
             engine.record_failed_judgement(&[a, b], jid);
         }
 
-        early_stop = refit_interim_scoring(
-            &mut engine, &item_ids, &interim_scoring_options, &judge_info, &resolved,
-            &titles, &mut interim_rankings, refits_run, total_judgements, loaded_judgements,
-            reporter.as_ref(),
-        );
-        if early_stop {
-            break;
+        if !refit_results.is_empty() {
+            early_stop = refit_interim_scoring(
+                &mut engine, &item_ids, &interim_scoring_options, &judge_info, &resolved,
+                &titles, &mut interim_rankings, refits_run, total_judgements, loaded_judgements,
+                reporter.as_ref(),
+            );
+            if early_stop {
+                break;
+            }
         }
     }
 
@@ -2745,13 +2747,15 @@ async fn run_lineup_judgements(
             engine.record_failed_judgement(lineup, *jid);
         }
 
-        early_stop = refit_interim_scoring(
-            &mut engine, &item_ids, &interim_scoring_options, &judge_info, resolved,
-            &titles, &mut interim_rankings, refits_run, total_judgements, loaded_judgements,
-            reporter.as_ref(),
-        );
-        if early_stop {
-            break;
+        if !refit_results.is_empty() {
+            early_stop = refit_interim_scoring(
+                &mut engine, &item_ids, &interim_scoring_options, &judge_info, resolved,
+                &titles, &mut interim_rankings, refits_run, total_judgements, loaded_judgements,
+                reporter.as_ref(),
+            );
+            if early_stop {
+                break;
+            }
         }
     }
 
@@ -5437,5 +5441,167 @@ mod tests {
             36,
             "expected all 36 distinct (criterion, ordered pair) prompts without repeats"
         );
+    }
+
+    #[tokio::test]
+    async fn test_all_failed_refits_do_not_trigger_early_stop_with_loaded_judgements() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // Server always replies with an unparseable verdict so every new
+        // judgement fails.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let bad_body = serde_json::json!({
+            "choices": [{
+                "message": { "content": "I cannot decide." },
+                "finish_reason": "stop"
+            }]
+        })
+        .to_string();
+        let server_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_hits_srv = server_hits.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else { break };
+                let body = bad_body.clone();
+                let hits = server_hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    hits.fetch_add(1, Ordering::Relaxed);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let endpoint = format!("http://127.0.0.1:{port}");
+        let items = vec![
+            Item::new("A", "Item A text"),
+            Item::new("B", "Item B text"),
+            Item::new("C", "Item C text"),
+        ];
+        let hash_of = |t: &str| format!("{:016x}", item_hash(t));
+        let ha = hash_of("Item A text");
+        let hb = hash_of("Item B text");
+        let hc = hash_of("Item C text");
+
+        // Seed pairwise and 3-way lineup JSONL files where A has a moderate
+        // edge over B and C — close enough to `stop_confidence` with small
+        // `selection_draws = 10` that repeated re-scoring on fresh seeds would
+        // fluctuate across the threshold if failed refits triggered re-scoring.
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let seed_pairs_path = tmp_dir.path().join("seed_pairs.jsonl");
+        let mut seed_lines = String::new();
+        for (a, h1, b, h2, win) in [
+            ("A", &ha, "B", &hb, 1.0),
+            ("B", &hb, "A", &ha, 0.0),
+            ("A", &ha, "C", &hc, 1.0),
+            ("C", &hc, "A", &ha, 0.0),
+            ("B", &hb, "C", &hc, 0.5),
+            ("A", &ha, "B", &hb, 0.0),
+        ] {
+            let rec = serde_json::json!({
+                "refit": 0,
+                "judge_endpoint": endpoint,
+                "judge_model": "single",
+                "logprobs": false,
+                "deliberation": false,
+                "reasoning_effort": null,
+                "provider": null,
+                "chat_template_kwargs": null,
+                "temperature": 0.0,
+                "hit_max_tokens": false,
+                "prompt_hash": "0000000000000000",
+                "criterion": "Which is better?",
+                "item1": a,
+                "item2": b,
+                "item1_text_hash": h1,
+                "item2_text_hash": h2,
+                "category_probs": [win, 1.0 - win],
+            });
+            seed_lines.push_str(&rec.to_string());
+            seed_lines.push('\n');
+        }
+        std::fs::write(&seed_pairs_path, seed_lines).unwrap();
+
+        let seed_lineups_path = tmp_dir.path().join("seed_lineups.jsonl");
+        let mut lineup_lines = String::new();
+        for ranking in [[0usize, 1, 2], [0, 2, 1], [1, 0, 2]] {
+            let rec = serde_json::json!({
+                "refit": 0,
+                "judge_endpoint": endpoint,
+                "judge_model": "single",
+                "logprobs": false,
+                "deliberation": false,
+                "reasoning_effort": null,
+                "provider": null,
+                "chat_template_kwargs": null,
+                "temperature": 0.0,
+                "hit_max_tokens": false,
+                "prompt_hash": "0000000000000000",
+                "criterion": "Which is better?",
+                "items": ["A", "B", "C"],
+                "item_text_hashes": [&ha, &hb, &hc],
+                "ranking": ranking,
+                "place_probs": [1.0, 1.0],
+            });
+            lineup_lines.push_str(&rec.to_string());
+            lineup_lines.push('\n');
+        }
+        std::fs::write(&seed_lineups_path, lineup_lines).unwrap();
+
+        for (lineup_size, seed_path) in [(2usize, &seed_pairs_path), (3usize, &seed_lineups_path)] {
+            let hits_before = server_hits.load(Ordering::Relaxed);
+            let req = RankRequest {
+                items: items.clone(),
+                criteria: vec!["Which is better?".into()],
+                load_judgements: Some(seed_path.clone()),
+                config: config::NanojudgeConfig {
+                    logprobs: Some(false),
+                    deliberation_enabled: Some(false),
+                    judgement_distribution: Some("top-heavy".into()),
+                    selection_top_k: Some(1),
+                    selection_draws: Some(10),
+                    stop_confidence: Some(0.80),
+                    lineup_size: Some(lineup_size),
+                    judgements_per_item: Some(30),
+                    judgements_per_refit: Some(1),
+                    min_uniform_edges: Some(1),
+                    retries: Some(0),
+                    seed: Some(7),
+                    judge: Some(vec![config::JudgeConfig {
+                        endpoint: endpoint.clone(),
+                        model: "single".into(),
+                        temperature: Some(0.0),
+                        max_tokens: Some(64),
+                        concurrency: Some(1),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                },
+                skip_probe: true,
+                ..Default::default()
+            };
+            let err = run_request(req, Arc::new(AtomicBool::new(false)), Arc::new(SilentReporter))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::NoResults(_)),
+                "lineup_size={lineup_size}: expected Error::NoResults when every new judgement fails, got {err:?}"
+            );
+            let hits_sent = server_hits.load(Ordering::Relaxed) - hits_before;
+            let expected_budget = (30 * 3usize).div_ceil(lineup_size);
+            assert_eq!(
+                hits_sent, expected_budget,
+                "lineup_size={lineup_size}: expected all {expected_budget} refits to run without premature early stop"
+            );
+        }
+        server.abort();
     }
 }
