@@ -368,6 +368,7 @@ async fn run_resolved(
             num_pairs,
             judge.concurrency,
             judge.min_logprob_coverage,
+            resolved.deliberation_enabled,
             template,
             resolved.seed,
             log_dir,
@@ -466,6 +467,7 @@ async fn run_benchmark(
     num_pairs: usize,
     concurrency: usize,
     min_logprob_coverage: f64,
+    deliberation_enabled: bool,
     template: &str,
     run_seed: Option<u64>,
     log_dir: Option<&Path>,
@@ -551,7 +553,14 @@ async fn run_benchmark(
         join_set.spawn(async move {
             let _permit = sem.acquire().await.unwrap();
             let start = Instant::now();
-            let result = send_pair_judgement_request(&client, &config, &prompt, min_logprob_coverage).await;
+            let result = send_pair_judgement_request(
+                &client,
+                &config,
+                &prompt,
+                min_logprob_coverage,
+                deliberation_enabled,
+            )
+            .await;
             let latency = start.elapsed().as_secs_f64();
 
             let single = match result {

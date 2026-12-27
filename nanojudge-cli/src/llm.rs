@@ -518,18 +518,31 @@ async fn send_chat_raw(
 }
 
 /// Send one HTTP request to the LLM and parse the pairwise verdict.
-/// Returns Ok when the model produced a reply (even if the verdict is unparseable
-/// or `finish_reason == "content_filter"`).
+/// Returns Ok when the model produced a reply (even if the verdict is
+/// unparseable, truncated with `finish_reason == "length"` when
+/// `deliberation_enabled` is true or `config.reasoning_effort` is not
+/// `"none"`, or `finish_reason == "content_filter"`).
 /// Returns Err on HTTP/network, blank-response, or endpoint-protocol failures.
 pub async fn send_pair_judgement_request(
     client: &Client,
     config: &LlmConfig,
     prompt: &str,
     min_logprob_coverage: f64,
+    deliberation_enabled: bool,
 ) -> Result<(ParseResult, LlmReply), LlmError> {
     let (reply, logprobs) = send_chat_raw(client, config, prompt).await?;
 
-    let parse_result = if reply.content_filtered {
+    // With deliberation enabled or reasoning active (`reasoning_effort` !=
+    // "none"), analysis/thinking comes before the final verdict, so a truncated
+    // (`finish_reason == "length"`) reply cannot be trusted (it may have
+    // mentioned a tentative verdict mid-analysis or mid-thought before
+    // reconsidering). With deliberation disabled and `reasoning_effort ==
+    // "none"`, the verdict comes first and the tight default `max_tokens` cap
+    // may legitimately clip a chatty model's trailing explanation after the
+    // verdict is already complete.
+    let reject_truncated =
+        deliberation_enabled || config.reasoning_effort.as_deref() != Some("none");
+    let parse_result = if reply.content_filtered || (reject_truncated && reply.hit_max_tokens) {
         ParseResult { category_probs: None, logprob_coverage: None }
     } else if config.logprobs {
         parse_response(&logprobs, min_logprob_coverage)
@@ -568,6 +581,7 @@ pub async fn judge_pair(
     item1_name: &str,
     item2_name: &str,
     min_logprob_coverage: f64,
+    deliberation_enabled: bool,
     max_retries: usize,
     verbose: bool,
     judge_name: &str,
@@ -575,7 +589,15 @@ pub async fn judge_pair(
 ) -> Result<PairJudgementResult, JudgementError> {
     let mut last_err = String::new();
     for attempt in 0..=max_retries {
-        match send_pair_judgement_request(client, config, prompt, min_logprob_coverage).await {
+        match send_pair_judgement_request(
+            client,
+            config,
+            prompt,
+            min_logprob_coverage,
+            deliberation_enabled,
+        )
+        .await
+        {
             Ok((parse_result, reply)) => {
                 return Ok(PairJudgementResult {
                     parse_result,
@@ -991,7 +1013,7 @@ mod tests {
                 provider: None,
                 request_timeout: None,
             };
-            let (parsed, _) = send_pair_judgement_request(&client, &config, "prompt", 0.95)
+            let (parsed, _) = send_pair_judgement_request(&client, &config, "prompt", 0.95, false)
                 .await
                 .unwrap();
             assert_eq!(parsed.category_probs, Some([1.0, 0.0]));
@@ -1081,6 +1103,180 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_pair_request_rejects_truncated_and_filtered_responses() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn run_one(
+            body: serde_json::Value,
+            logprobs: bool,
+            deliberation_enabled: bool,
+            reasoning_effort: Option<&str>,
+        ) -> (ParseResult, LlmReply) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let body_str = body.to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body_str.len(),
+                body_str
+            );
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+
+            let client = Client::new();
+            let config = LlmConfig {
+                endpoint: format!("http://127.0.0.1:{port}"),
+                model: "test".to_string(),
+                api_key: None,
+                temperature: 0.0,
+                max_tokens: 64,
+                logprobs,
+                reasoning_effort: reasoning_effort.map(String::from),
+                provider: None,
+                top_p: None,
+                presence_penalty: None,
+                chat_template_kwargs: None,
+                request_timeout: None,
+            };
+            let result = send_pair_judgement_request(
+                &client,
+                &config,
+                "prompt",
+                0.95,
+                deliberation_enabled,
+            )
+            .await
+            .unwrap();
+            server.await.unwrap();
+            result
+        }
+
+        // Deliberation ON: truncated text with a mid-deliberation verdict must
+        // be rejected.
+        let truncated_text = "My initial assessment would be Verdict: Option 1. \
+                              However, upon reconsidering the evidence for Option 2, I";
+        let (parsed, reply) = run_one(
+            serde_json::json!({
+                "choices": [{
+                    "message": { "content": truncated_text },
+                    "finish_reason": "length"
+                }]
+            }),
+            false,
+            true,
+            Some("none"),
+        )
+        .await;
+        assert!(parsed.category_probs.is_none());
+        assert!(parsed.logprob_coverage.is_none());
+        assert!(reply.hit_max_tokens);
+
+        // Deliberation ON: truncated logprobs response with an early verdict
+        // must also be rejected.
+        let (parsed, reply) = run_one(
+            serde_json::json!({
+                "choices": [{
+                    "message": { "content": truncated_text },
+                    "finish_reason": "length",
+                    "logprobs": {
+                        "content": [
+                            {"token": "Verdict: Option "},
+                            {"token": "1", "top_logprobs": [{"token": "1", "logprob": 0.0}]}
+                        ]
+                    }
+                }]
+            }),
+            true,
+            true,
+            Some("none"),
+        )
+        .await;
+        assert!(parsed.category_probs.is_none());
+        assert!(parsed.logprob_coverage.is_none());
+        assert!(reply.hit_max_tokens);
+
+        // Deliberation OFF with reasoning active (`reasoning_effort` != "none"):
+        // truncated thinking text mentioning a tentative verdict must be rejected.
+        let truncated_thinking = "<think>First glance says Verdict: Option 1, wait actually";
+        for effort in [None, Some("low")] {
+            let (parsed, reply) = run_one(
+                serde_json::json!({
+                    "choices": [{
+                        "message": { "content": truncated_thinking },
+                        "finish_reason": "length"
+                    }]
+                }),
+                false,
+                false,
+                effort,
+            )
+            .await;
+            assert!(parsed.category_probs.is_none());
+            assert!(parsed.logprob_coverage.is_none());
+            assert!(reply.hit_max_tokens);
+        }
+
+        // Deliberation OFF with reasoning OFF (`reasoning_effort == "none"`):
+        // a chatty model cut off after stating its verdict on line 1 is still accepted.
+        let chatty_truncated = "Verdict: Option 1\n\nOption 1 is better because";
+        let (parsed, reply) = run_one(
+            serde_json::json!({
+                "choices": [{
+                    "message": { "content": chatty_truncated },
+                    "finish_reason": "length"
+                }]
+            }),
+            false,
+            false,
+            Some("none"),
+        )
+        .await;
+        assert_eq!(parsed.category_probs, Some([1.0, 0.0]));
+        assert!(reply.hit_max_tokens);
+
+        // Complete response with finish_reason "stop" still parses.
+        let (parsed, reply) = run_one(
+            serde_json::json!({
+                "choices": [{
+                    "message": { "content": "Verdict: Option 2" },
+                    "finish_reason": "stop"
+                }]
+            }),
+            false,
+            true,
+            Some("none"),
+        )
+        .await;
+        assert_eq!(parsed.category_probs, Some([0.0, 1.0]));
+        assert!(!reply.hit_max_tokens);
+        assert!(!reply.content_filtered);
+
+        // Content-filtered response is always rejected regardless of mode.
+        for deliberation_enabled in [true, false] {
+            let (parsed, reply) = run_one(
+                serde_json::json!({
+                    "choices": [{
+                        "message": { "content": "Verdict: Option 2" },
+                        "finish_reason": "content_filter"
+                    }]
+                }),
+                false,
+                deliberation_enabled,
+                Some("none"),
+            )
+            .await;
+            assert!(parsed.category_probs.is_none());
+            assert!(!reply.hit_max_tokens);
+            assert!(reply.content_filtered);
+        }
+    }
+
+    #[tokio::test]
     async fn test_empty_and_missing_logprobs_replies_classified_distinctly() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
@@ -1116,7 +1312,7 @@ mod tests {
                 provider: None,
                 request_timeout: None,
             };
-            let result = send_pair_judgement_request(&client, &config, "prompt", 0.95).await;
+            let result = send_pair_judgement_request(&client, &config, "prompt", 0.95, true).await;
             server.await.unwrap();
             result
         }
@@ -1310,7 +1506,7 @@ mod tests {
             });
 
             let client = Client::new();
-            let result = send_pair_judgement_request(&client, &test_config(port), "prompt", 0.95).await;
+            let result = send_pair_judgement_request(&client, &test_config(port), "prompt", 0.95, true).await;
             server.await.unwrap();
             result
         }
@@ -1319,7 +1515,7 @@ mod tests {
         let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let closed_port = closed_listener.local_addr().unwrap().port();
         drop(closed_listener);
-        let err = send_pair_judgement_request(&Client::new(), &test_config(closed_port), "prompt", 0.95)
+        let err = send_pair_judgement_request(&Client::new(), &test_config(closed_port), "prompt", 0.95, true)
             .await
             .err()
             .expect("closed port must fail");

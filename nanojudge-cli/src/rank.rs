@@ -1795,6 +1795,7 @@ async fn run_pairwise_judgements(
                 let criteria = criteria.clone();
                 let deliberation_length = deliberation_length.clone();
                 let min_logprob_coverage = judge_min_logprob_coverages[judge_idx];
+                let deliberation_enabled = resolved.deliberation_enabled;
                 let assigned_judge_id = judge_ids[judge_idx];
                 let judge_name = judge_display_names[judge_idx].clone();
                 let reuse_enabled = reusing[judge_idx];
@@ -1853,6 +1854,7 @@ async fn run_pairwise_judgements(
                                     title_a,
                                     title_b,
                                     min_logprob_coverage,
+                                    deliberation_enabled,
                                     max_retries,
                                     verbose,
                                     judge_name,
