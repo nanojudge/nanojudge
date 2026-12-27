@@ -38,8 +38,9 @@ pub struct LaplaceFit {
     pub bias_means: Vec<f64>,
     /// Posterior standard deviation per judge bias (slot-0).
     pub bias_stds: Vec<f64>,
-    /// Full MAP free per-slot advantages per judge (length `num_slots − 1` each;
-    /// the reference slot is omitted). Slot 0 equals `bias_means`.
+    /// Full MAP free per-slot advantages per judge (length `num_slots[k] − 1`
+    /// for judge `k`; each judge's highest seen slot is pinned to 0 as its
+    /// reference slot and omitted). Slot 0 equals `bias_means`.
     pub bias_free: Vec<Vec<f64>>,
 }
 
@@ -108,25 +109,33 @@ pub(crate) fn fit_linear(
     max_iterations: usize,
     tol: f64,
 ) -> LaplaceFit {
-    // Number of presentation slots: one past the highest slot index seen, at
-    // least 2. Each judge gets `num_slots − 1` free advantage params; the highest
-    // slot is the pinned zero reference.
-    let mut num_slots = 2usize;
-    for &(_, _, _, _, s1, s2, _) in edges {
-        num_slots = num_slots.max(s1 as usize + 1).max(s2 as usize + 1);
+    // Number of presentation slots per judge: one past the highest slot index
+    // seen by that judge, at least 2. Each judge gets `num_slots[k] − 1` free
+    // advantage params, with that judge's highest slot pinned to 0 as its own
+    // reference so mixing pairwise and lineup judges never alters another
+    // judge's bias parameterization or prior.
+    let mut num_slots_per_judge = vec![2usize; num_judges];
+    for &(_, _, _, k, s1, s2, _) in edges {
+        num_slots_per_judge[k] = num_slots_per_judge[k]
+            .max(s1 as usize + 1)
+            .max(s2 as usize + 1);
     }
-    let free_per_judge = num_slots - 1;
-    let dim = num_items + num_judges * free_per_judge;
+    let mut bias_offsets = Vec::with_capacity(num_judges);
+    let mut dim = num_items;
+    for &ns in &num_slots_per_judge {
+        bias_offsets.push(dim);
+        dim += ns - 1;
+    }
     let theta_precision = 1.0 / prior_tau2 + regularization_strength;
     let bias_precision = 1.0 / bias_prior_tau2;
 
-    // Parameter index of judge `k`'s slot `s` advantage, or None if `s` is the
-    // reference slot (contributes 0, no parameter).
+    // Parameter index of judge `k`'s slot `s` advantage, or None if `s` is
+    // judge `k`'s reference slot (contributes 0, no parameter).
     let bias_idx = |k: usize, s: usize| -> Option<usize> {
-        if s + 1 >= num_slots {
+        if s + 1 >= num_slots_per_judge[k] {
             None
         } else {
-            Some(num_items + k * free_per_judge + s)
+            Some(bias_offsets[k] + s)
         }
     };
 
@@ -294,7 +303,11 @@ pub(crate) fn fit_linear(
         .collect();
     // Full free advantage vector per judge.
     let bias_free: Vec<Vec<f64>> = (0..num_judges)
-        .map(|k| (0..free_per_judge).map(|s| phi[num_items + k * free_per_judge + s]).collect())
+        .map(|k| {
+            let start = bias_offsets[k];
+            let free = num_slots_per_judge[k] - 1;
+            phi[start..start + free].to_vec()
+        })
         .collect();
 
     LaplaceFit { means, stds, bias_means, bias_stds, bias_free }
@@ -655,5 +668,47 @@ mod tests {
         for (idx, &s) in f.stds.iter().enumerate() {
             assert!(s > 0.3, "item {idx} std unexpectedly tiny: {s}");
         }
+    }
+
+    #[test]
+    fn test_mixed_lineup_sizes_preserve_per_judge_bias_model() {
+        // Judge 0 evaluates pairs on items {0, 1} with strong first-position
+        // bias. Judge 1 evaluates 3-way lineups (slots 0, 1, 2) on disjoint
+        // items {2, 3, 4}. Adding Judge 1 must not change Judge 0's free-slot
+        // count, prior, fitted bias, or item strength gap.
+        let mut pair_edges: Vec<IndexedEdge> = Vec::new();
+        for _ in 0..10 {
+            pair_edges.push((0, 1, 0.85, 0, 0, 1, 1.0));
+            pair_edges.push((1, 0, 0.80, 0, 0, 1, 1.0));
+        }
+
+        let f_alone = fit_linear(
+            5, 1, &pair_edges, PRIOR_TAU2, REG, 0.5, BIAS_PRIOR_TAU2, 100, 1e-10,
+        );
+
+        let mut mixed_edges = pair_edges.clone();
+        for _ in 0..10 {
+            mixed_edges.push((2, 3, 0.7, 1, 0, 1, 2.0 / 3.0));
+            mixed_edges.push((2, 4, 0.9, 1, 0, 2, 2.0 / 3.0));
+            mixed_edges.push((3, 4, 0.75, 1, 1, 2, 2.0 / 3.0));
+        }
+        let f_mixed = fit_linear(
+            5, 2, &mixed_edges, PRIOR_TAU2, REG, 0.5, BIAS_PRIOR_TAU2, 100, 1e-10,
+        );
+
+        assert_eq!(f_mixed.bias_free[0].len(), 1, "pairwise judge must keep 1 free bias param");
+        assert_eq!(f_mixed.bias_free[1].len(), 2, "3-way judge must get 2 free bias params");
+        assert!(
+            (f_mixed.bias_means[0] - f_alone.bias_means[0]).abs() < 1e-9,
+            "Judge 0 bias changed from {} to {} when Judge 1 added 3-way data",
+            f_alone.bias_means[0],
+            f_mixed.bias_means[0],
+        );
+        let gap_alone = f_alone.means[0] - f_alone.means[1];
+        let gap_mixed = f_mixed.means[0] - f_mixed.means[1];
+        assert!(
+            (gap_mixed - gap_alone).abs() < 1e-9,
+            "Items 0-1 gap changed from {gap_alone} to {gap_mixed}",
+        );
     }
 }
