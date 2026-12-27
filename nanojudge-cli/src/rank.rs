@@ -475,6 +475,7 @@ fn compute_judge_counts(
     normalized_weights: &[f64],
     cumulative_assigned: &mut [usize],
     cumulative_total: usize,
+    rng: &mut impl rand::Rng,
 ) -> Vec<usize> {
     let num_judges = normalized_weights.len();
 
@@ -487,13 +488,23 @@ fn compute_judge_counts(
         let floor = (target_this_refit.floor() as usize)
             .min(judgements_before_refit.saturating_sub(assigned));
         counts.push(floor);
-        remainders.push((i, target_this_refit - floor as f64));
+        if w > 0.0 {
+            remainders.push((i, target_this_refit - floor as f64));
+        }
         assigned += floor;
     }
 
-    remainders.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
-    for &(judge_idx, _) in remainders.iter().take(judgements_before_refit - assigned) {
-        counts[judge_idx] += 1;
+    let remaining = judgements_before_refit - assigned;
+    if remaining > 0 {
+        // Shuffle before stable-sorting by remainder so equal-remainder ties
+        // break randomly rather than always favoring lower indices (which
+        // otherwise permanently correlates judges with criteria when
+        // judgements_per_refit is small).
+        remainders.shuffle(rng);
+        remainders.sort_by(|a, b| b.1.total_cmp(&a.1));
+        for &(judge_idx, _) in remainders.iter().take(remaining) {
+            counts[judge_idx] += 1;
+        }
     }
 
     for (i, &count) in counts.iter().enumerate() {
@@ -515,6 +526,7 @@ fn assign_judgements_to_judges(
         normalized_weights,
         cumulative_assigned,
         cumulative_total,
+        rng,
     );
 
     let mut assignments: Vec<usize> = Vec::with_capacity(judgements_before_refit);
@@ -2977,6 +2989,41 @@ mod tests {
         assert_eq!(cumulative.iter().sum::<usize>(), 9);
         assert!(cumulative[0] >= 4 && cumulative[0] <= 5);
         assert!(cumulative[1] >= 4 && cumulative[1] <= 5);
+    }
+
+    #[test]
+    fn test_equal_weight_judges_and_criteria_do_not_lockstep_at_refit_one() {
+        // With equal weights and judgements_per_refit = 1, deterministic tie-breaking
+        // would permanently pair judge 0 with criterion 0 and judge 1 with criterion 1.
+        for (k, steps) in [(2usize, 100usize), (3usize, 150usize)] {
+            let weights = vec![1.0 / k as f64; k];
+            let mut cum_j = vec![0usize; k];
+            let mut cum_c = vec![0usize; k];
+            let mut rng = seed::make_rng(Some(42), seed::SUBSYSTEM_JUDGE_ASSIGN);
+            let mut matrix = vec![vec![0usize; k]; k];
+
+            for total in 1..=steps {
+                let js = assign_judgements_to_judges(1, &weights, &mut cum_j, total, &mut rng);
+                let cs = assign_judgements_to_judges(1, &weights, &mut cum_c, total, &mut rng);
+                assert_eq!(js.len(), 1);
+                assert_eq!(cs.len(), 1);
+                matrix[js[0]][cs[0]] += 1;
+            }
+
+            // Cumulative quotas stay exact for both judges and criteria.
+            assert_eq!(cum_j, vec![steps / k; k]);
+            assert_eq!(cum_c, vec![steps / k; k]);
+
+            // Every (judge, criterion) combination must occur, not just the diagonal.
+            for (j, row) in matrix.iter().enumerate() {
+                for (c, &count) in row.iter().enumerate() {
+                    assert!(
+                        count > 0,
+                        "k={k}: judge {j} was never paired with criterion {c} (matrix={matrix:?})"
+                    );
+                }
+            }
+        }
     }
 
     // Hashes of the fixture items A, B, C (truncated SHA-256 of "item:A" etc.),
