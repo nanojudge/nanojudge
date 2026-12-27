@@ -31,7 +31,7 @@ impl std::fmt::Display for LlmError {
 pub enum JudgementError {
     /// Request failed (permanent HTTP error or retries exhausted); the run
     /// records a failed judgement and continues.
-    Failed(String),
+    Failed { message: String, retries_used: usize },
     /// Endpoint broke a protocol invariant (missing logprobs, inconsistent
     /// token counts, conflicting reasoning fields); aborts the whole run.
     Fatal(String),
@@ -612,7 +612,10 @@ pub async fn judge_pair(
                 return Err(JudgementError::Fatal(e));
             }
             Err(LlmError::Permanent(e)) => {
-                return Err(JudgementError::Failed(e));
+                return Err(JudgementError::Failed {
+                    message: e,
+                    retries_used: attempt,
+                });
             }
             Err(LlmError::Retryable(e)) => {
                 last_err = e;
@@ -632,7 +635,10 @@ pub async fn judge_pair(
         }
     }
 
-    Err(JudgementError::Failed(last_err))
+    Err(JudgementError::Failed {
+        message: last_err,
+        retries_used: max_retries,
+    })
 }
 
 /// Result of a single lineup judgement call.
@@ -723,7 +729,10 @@ pub async fn judge_lineup(
                 return Err(JudgementError::Fatal(e));
             }
             Err(LlmError::Permanent(e)) => {
-                return Err(JudgementError::Failed(e));
+                return Err(JudgementError::Failed {
+                    message: e,
+                    retries_used: attempt,
+                });
             }
             Err(LlmError::Retryable(e)) => {
                 last_err = e;
@@ -740,7 +749,10 @@ pub async fn judge_lineup(
         }
     }
 
-    Err(JudgementError::Failed(last_err))
+    Err(JudgementError::Failed {
+        message: last_err,
+        retries_used: max_retries,
+    })
 }
 
 #[cfg(test)]
@@ -1586,5 +1598,77 @@ mod tests {
             matches!(err, LlmError::Retryable(ref s) if s.contains("missing choices") && s.contains("status")),
             "{err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_failed_judgement_errors_report_retries_used() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn serve_statuses(statuses: Vec<(u16, &'static str)>) -> (String, tokio::task::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handle = tokio::spawn(async move {
+                for (code, body) in statuses {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 {code} ERR\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            });
+            (format!("http://127.0.0.1:{port}"), handle)
+        }
+
+        let make_config = |endpoint: String| LlmConfig {
+            endpoint,
+            model: "test".to_string(),
+            api_key: None,
+            temperature: 0.0,
+            max_tokens: 32,
+            logprobs: false,
+            reasoning_effort: Some("none".to_string()),
+            provider: None,
+            top_p: None,
+            presence_penalty: None,
+            chat_template_kwargs: None,
+            request_timeout: None,
+        };
+        let client = Client::new();
+
+        // 1. Exhausted retries on pair & lineup (max_retries = 1 -> retries_used = 1).
+        let (ep1, s1) = serve_statuses(vec![(500, "down"), (500, "still down")]).await;
+        let (ep2, s2) = serve_statuses(vec![(500, "down"), (500, "still down")]).await;
+        // 2. Retryable error then permanent HTTP 400 (max_retries = 2 -> retries_used = 1).
+        let (ep3, s3) = serve_statuses(vec![(500, "transient"), (400, "bad req")]).await;
+        let (ep4, s4) = serve_statuses(vec![(500, "transient"), (400, "bad req")]).await;
+        // 3. Immediate permanent HTTP 400 on attempt 0 -> retries_used = 0.
+        let (ep5, s5) = serve_statuses(vec![(400, "bad req")]).await;
+
+        let c1 = make_config(ep1);
+        let c2 = make_config(ep2);
+        let c3 = make_config(ep3);
+        let c4 = make_config(ep4);
+        let c5 = make_config(ep5);
+
+        let (r1, r2, r3, r4, r5) = tokio::join!(
+            judge_pair(&client, &c1, "p", "A", "B", 0.95, false, 1, false, "j", &crate::SilentReporter),
+            judge_lineup(&client, &c2, "p", 3, 0.95, 1, false, "j", &crate::SilentReporter),
+            judge_pair(&client, &c3, "p", "A", "B", 0.95, false, 2, false, "j", &crate::SilentReporter),
+            judge_lineup(&client, &c4, "p", 3, 0.95, 2, false, "j", &crate::SilentReporter),
+            judge_pair(&client, &c5, "p", "A", "B", 0.95, false, 2, false, "j", &crate::SilentReporter),
+        );
+        for s in [s1, s2, s3, s4, s5] {
+            s.await.unwrap();
+        }
+
+        assert!(matches!(r1, Err(JudgementError::Failed { retries_used: 1, .. })));
+        assert!(matches!(r2, Err(JudgementError::Failed { retries_used: 1, .. })));
+        assert!(matches!(r3, Err(JudgementError::Failed { retries_used: 1, .. })));
+        assert!(matches!(r4, Err(JudgementError::Failed { retries_used: 1, .. })));
+        assert!(matches!(r5, Err(JudgementError::Failed { retries_used: 0, .. })));
     }
 }

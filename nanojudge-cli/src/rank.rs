@@ -2077,11 +2077,12 @@ async fn run_pairwise_judgements(
                 Ok((Err(JudgementError::Fatal(msg)), ..)) => {
                     return Err(Error::Endpoint(msg));
                 }
-                Ok((Err(JudgementError::Failed(e)), _hash, _saved_prompt, assigned_judge_id, judge_idx, finished_at)) => {
+                Ok((Err(JudgementError::Failed { message: e, retries_used }), _hash, _saved_prompt, assigned_judge_id, judge_idx, finished_at)) => {
                     let entry = &mut judge_last_finish[judge_idx];
                     if entry.is_none() || finished_at > entry.unwrap() {
                         *entry = Some(finished_at);
                     }
+                    total_retries += retries_used;
                     failed_requests += 1;
                     refit_failed_requests += 1;
                     refit_failed_pairs.push((
@@ -2656,11 +2657,12 @@ async fn run_lineup_judgements(
                 Ok((Err(JudgementError::Fatal(msg)), ..)) => {
                     return Err(Error::Endpoint(msg));
                 }
-                Ok((Err(JudgementError::Failed(e)), _hash, _saved_prompt, assigned_judge_id, judge_idx, finished_at)) => {
+                Ok((Err(JudgementError::Failed { message: e, retries_used }), _hash, _saved_prompt, assigned_judge_id, judge_idx, finished_at)) => {
                     let entry = &mut judge_last_finish[judge_idx];
                     if entry.is_none() || finished_at > entry.unwrap() {
                         *entry = Some(finished_at);
                     }
+                    total_retries += retries_used;
                     failed_requests += 1;
                     refit_failed_requests += 1;
                     refit_failed_lineups.push((
@@ -3199,8 +3201,13 @@ mod tests {
         let sends = AtomicUsize::new(0);
         let cell = Arc::new(OnceCell::new());
         assert_eq!(
-            judge_counted(Some(cell.clone()), &sends, Err(JudgementError::Failed("down".into()))).await,
-            Err(JudgementError::Failed("down".into()))
+            judge_counted(
+                Some(cell.clone()),
+                &sends,
+                Err(JudgementError::Failed { message: "down".into(), retries_used: 0 }),
+            )
+            .await,
+            Err(JudgementError::Failed { message: "down".into(), retries_used: 0 })
         );
         assert_eq!(judge_counted(Some(cell.clone()), &sends, reply(None)).await, Ok((None, false)));
         assert_eq!(judge_counted(Some(cell.clone()), &sends, reply(Some(3))).await, Ok((Some(3), false)));
@@ -3226,10 +3233,17 @@ mod tests {
         let sends = AtomicUsize::new(0);
         let cell = Arc::new(OnceCell::new());
         let (first, second) = tokio::join!(
-            judge_counted(Some(cell.clone()), &sends, Err(JudgementError::Failed("down".into()))),
+            judge_counted(
+                Some(cell.clone()),
+                &sends,
+                Err(JudgementError::Failed { message: "down".into(), retries_used: 0 }),
+            ),
             judge_counted(Some(cell.clone()), &sends, reply(Some(2))),
         );
-        assert_eq!(first, Err(JudgementError::Failed("down".into())));
+        assert_eq!(
+            first,
+            Err(JudgementError::Failed { message: "down".into(), retries_used: 0 })
+        );
         assert_eq!(second, Ok((Some(2), false)));
         assert_eq!(sends.load(Ordering::SeqCst), 2);
     }
@@ -5652,5 +5666,113 @@ mod tests {
             );
         }
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_exhausted_request_retries_are_included_in_reported_total() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        struct CaptureReporter(std::sync::Mutex<Vec<String>>);
+        impl Reporter for CaptureReporter {
+            fn line(&self, msg: &str) {
+                self.0.lock().unwrap().push(msg.to_string());
+            }
+            fn raw(&self, _text: &str) {}
+        }
+
+        async fn run_mode(lineup_size: usize, ok_content: &'static str) -> (Vec<String>, usize) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_server = hits.clone();
+            let server = tokio::spawn(async move {
+                // First request succeeds immediately (0 retries); subsequent
+                // requests fail with HTTP 500 (initial attempt + 1 exhausted retry).
+                let ok_body = serde_json::json!({
+                    "choices": [{
+                        "message": { "content": ok_content },
+                        "finish_reason": "stop"
+                    }]
+                })
+                .to_string();
+                let ok_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok_body}",
+                    ok_body.len()
+                );
+                let err_resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndown";
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let idx = hits_server.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = [0u8; 8192];
+                    let _ = stream.read(&mut buf).await;
+                    let resp = if idx == 0 { ok_resp.as_str() } else { err_resp };
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            });
+
+            let reporter = Arc::new(CaptureReporter(std::sync::Mutex::new(Vec::new())));
+            let items: Vec<Item> = ["A", "B", "C"]
+                .iter()
+                .map(|n| Item::new(*n, format!("item:{n}")))
+                .collect();
+            let req = RankRequest {
+                items,
+                criteria: vec!["Which is better?".into()],
+                config: config::NanojudgeConfig {
+                    logprobs: Some(false),
+                    deliberation_enabled: Some(false),
+                    judgement_distribution: Some("uniform".into()),
+                    lineup_size: Some(lineup_size),
+                    // Budget = ceil(jpi * 3 / lineup_size) = 2 for both (2, 1) and (3, 2).
+                    judgements_per_item: Some(if lineup_size == 2 { 1 } else { 2 }),
+                    judgements_per_refit: Some(2),
+                    retries: Some(1),
+                    seed: Some(1),
+                    judge: Some(vec![config::JudgeConfig {
+                        endpoint: format!("http://127.0.0.1:{port}"),
+                        model: "single".into(),
+                        // Non-zero temperature in text mode disables prompt reuse
+                        // so the second judgement always hits the mock server.
+                        temperature: Some(0.5),
+                        max_tokens: Some(64),
+                        concurrency: Some(1),
+                        reasoning_effort: Some("none".into()),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                },
+                skip_probe: true,
+                ..Default::default()
+            };
+
+            run_request(req, Arc::new(AtomicBool::new(false)), reporter.clone())
+                .await
+                .unwrap();
+            server.abort();
+            (reporter.0.lock().unwrap().clone(), hits.load(Ordering::SeqCst))
+        }
+
+        let ((pair_lines, pair_hits), (lineup_lines, lineup_hits)) = tokio::join!(
+            run_mode(2, "Verdict: Option 1"),
+            run_mode(3, "1st: Option A\n2nd: Option B\n3rd: Option C"),
+        );
+
+        for (label, lines, hits) in [
+            ("pair", pair_lines, pair_hits),
+            ("lineup", lineup_lines, lineup_hits),
+        ] {
+            assert_eq!(hits, 3, "{label}: expected 1 success + 2 failed attempts");
+            assert!(
+                lines.iter().any(|l| l == "Request retries: 1"),
+                "{label}: expected 'Request retries: 1' in {lines:?}"
+            );
+            assert!(
+                lines.iter().any(|l| l == "Request failures: 1"),
+                "{label}: expected 'Request failures: 1' in {lines:?}"
+            );
+        }
     }
 }
