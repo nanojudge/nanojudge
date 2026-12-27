@@ -82,9 +82,16 @@ pub fn run_file(
     if !path.exists() {
         return Err(Error::Io(format!("File not found: {}", path.display())));
     }
-    let file = std::fs::File::open(path)
-        .map_err(|e| Error::Io(format!("Failed to open {}: {e}", path.display())))?;
-    run_reader_named(std::io::BufReader::new(file), path, opts, reporter)
+    let validated = validate_score_options(&opts)?;
+    let loaded = load_edges(
+        path,
+        opts.verdict_temperature,
+        &opts.judge_verdict_temperatures,
+        None,
+        false,
+        reporter,
+    )?;
+    score_loaded_edges(loaded, opts, validated, reporter)
 }
 
 /// Score saved JSONL judgements from any in-memory reader (e.g. `Cursor`, `&[u8]`).
@@ -93,15 +100,28 @@ pub fn run_reader(
     opts: ScoreOptions,
     reporter: &dyn Reporter,
 ) -> crate::Result<RankingOutput> {
-    run_reader_named(reader, Path::new("<input>"), opts, reporter)
+    let validated = validate_score_options(&opts)?;
+    let loaded = load_edges_from_reader(
+        reader,
+        Path::new("<input>"),
+        opts.verdict_temperature,
+        &opts.judge_verdict_temperatures,
+        None,
+        false,
+        reporter,
+    )?;
+    score_loaded_edges(loaded, opts, validated, reporter)
 }
 
-fn run_reader_named(
-    reader: impl BufRead,
-    source: &Path,
-    opts: ScoreOptions,
-    reporter: &dyn Reporter,
-) -> crate::Result<RankingOutput> {
+struct ValidatedScoreOptions {
+    bias_prior_logit: f64,
+    confidence_level: f64,
+    regularization_strength: f64,
+    prior_tau2: f64,
+    bias_prior_tau2: f64,
+}
+
+fn validate_score_options(opts: &ScoreOptions) -> crate::Result<ValidatedScoreOptions> {
     let bias_prior = opts.bias_prior.unwrap_or(DEFAULT_BIAS_PRIOR);
     if !bias_prior.is_finite() || bias_prior <= 0.0 || bias_prior >= 1.0 {
         return Err(Error::Config("bias-prior must be greater than 0.0 and less than 1.0".into()));
@@ -139,8 +159,31 @@ fn run_reader_named(
         }
     }
 
+    Ok(ValidatedScoreOptions {
+        bias_prior_logit,
+        confidence_level,
+        regularization_strength,
+        prior_tau2,
+        bias_prior_tau2,
+    })
+}
+
+#[allow(clippy::type_complexity)]
+fn score_loaded_edges(
+    loaded: (Vec<Edge>, Vec<usize>, Vec<String>, Vec<u64>, Vec<String>, Vec<String>, usize, bool, HashMap<u64, f64>, Vec<String>, Vec<serde_json::Value>),
+    opts: ScoreOptions,
+    validated: ValidatedScoreOptions,
+    reporter: &dyn Reporter,
+) -> crate::Result<RankingOutput> {
+    let ValidatedScoreOptions {
+        bias_prior_logit,
+        confidence_level,
+        regularization_strength,
+        prior_tau2,
+        bias_prior_tau2,
+    } = validated;
     let (edges, _, item_names, judge_ids, judge_display_names, judge_flag_keys, total_judgements, logprobs_mode, judge_temps_used, item_hashes, _) =
-        load_edges_from_reader(reader, source, opts.verdict_temperature, &opts.judge_verdict_temperatures, None, false, reporter)?;
+        loaded;
 
     if edges.is_empty() {
         return Err(Error::Input("No valid judgements found in the file".into()));
@@ -320,17 +363,17 @@ pub(crate) fn load_edges(
     keep_records: bool,
     reporter: &dyn Reporter,
 ) -> crate::Result<(Vec<Edge>, Vec<usize>, Vec<String>, Vec<u64>, Vec<String>, Vec<String>, usize, bool, HashMap<u64, f64>, Vec<String>, Vec<serde_json::Value>)> {
-    let file = std::fs::File::open(path)
-        .map_err(|e| Error::Io(format!("Failed to open {}: {e}", path.display())))?;
-    load_edges_from_reader(
-        std::io::BufReader::new(file),
-        path,
-        global_verdict_temperature,
-        per_judge_verdict_temperatures,
-        expected_lineup_size,
-        keep_records,
-        reporter,
-    )
+    crate::jsonl::with_shared_reader(path, |reader| {
+        load_edges_from_reader(
+            reader,
+            path,
+            global_verdict_temperature,
+            per_judge_verdict_temperatures,
+            expected_lineup_size,
+            keep_records,
+            reporter,
+        )
+    })
 }
 
 #[allow(clippy::type_complexity)]
@@ -1097,5 +1140,62 @@ mod tests {
         assert_eq!(records[0]["reasoning"], "thought");
         assert!(records[1].get("prompt").is_none());
         assert_eq!(records[1]["response"], "First place is Option A");
+    }
+
+    #[test]
+    fn test_score_run_file_waits_for_exclusive_jsonl_lock() {
+        use std::io::Write;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let f = write_jsonl(&[
+            r#"{"refit":0,"item1":"A","item2":"B","item1_text_hash":"34482beefb0cc992","item2_text_hash":"b0e6004ac03e61d2","category_probs":[0.9,0.1],"judge_model":"m","judge_endpoint":"http://e","logprobs":true,"deliberation":false}"#,
+            r#"{"refit":0,"item1":"B","item2":"C","item1_text_hash":"b0e6004ac03e61d2","item2_text_hash":"9188835ed6d49e09","category_probs":[0.9,0.1],"judge_model":"m","judge_endpoint":"http://e","logprobs":true,"deliberation":false}"#,
+        ]);
+        let path = f.path().to_path_buf();
+
+        // Simulate an active JsonlWriter holding the exclusive lock mid-write
+        // with a partial line that will be rolled back before unlocking.
+        let mut writer_file = std::fs::OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(&path)
+            .unwrap();
+        writer_file.lock().unwrap();
+        let len_before = writer_file.metadata().unwrap().len();
+        writer_file.write_all(b"{\"refit\":1,\"item1\":\"A\"").unwrap();
+
+        let started = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        let started_t = started.clone();
+        let finished_t = finished.clone();
+        let path_t = path.clone();
+        let handle = std::thread::spawn(move || {
+            started_t.store(true, Ordering::Release);
+            let out = run_file(&path_t, ScoreOptions::default(), &SilentReporter).unwrap();
+            finished_t.store(true, Ordering::Release);
+            out
+        });
+
+        while !started.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(
+            !finished.load(Ordering::Acquire),
+            "score::run_file must wait for exclusive writer lock instead of reading a partial line"
+        );
+
+        writer_file.set_len(len_before).unwrap();
+        writer_file.unlock().unwrap();
+
+        let out = handle.join().unwrap();
+        let ordered_names: Vec<&str> = out
+            .scoring
+            .rankings
+            .iter()
+            .map(|r| out.item_names[r.item as usize].as_str())
+            .collect();
+        assert_eq!(ordered_names, vec!["A", "B", "C"]);
     }
 }

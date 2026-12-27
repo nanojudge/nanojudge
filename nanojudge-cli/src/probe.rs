@@ -232,7 +232,7 @@ pub(crate) async fn check_judges<'a>(
 /// All probe records in the file, oldest first. Empty if the file doesn't
 /// exist yet.
 fn read_records(path: &Path) -> crate::Result<Vec<Value>> {
-    let text = match std::fs::read_to_string(path) {
+    let text = match crate::jsonl::read_to_string_locked(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(Error::Io(format!("could not read {}: {e}", path.display()))),

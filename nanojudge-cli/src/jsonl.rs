@@ -124,16 +124,84 @@ fn unique_jsonl_path(dir: &Path, prefix: &str, timestamp: u64, attempt: usize) -
     dir.join(name)
 }
 
-/// A file that can inspect its end and be cut back to an earlier length, so a
-/// missing trailing newline is repaired before appending and a failed append
-/// removes the separator and partial line it left behind.
+struct SharedUnlock<'a> {
+    file: &'a std::fs::File,
+    locked: bool,
+}
+
+impl Drop for SharedUnlock<'_> {
+    fn drop(&mut self) {
+        if self.locked {
+            let _ = self.file.unlock();
+        }
+    }
+}
+
+/// Read an entire JSONL file under a shared file lock so concurrent
+/// `JsonlWriter::append` calls cannot expose a half-written or rolling-back
+/// line (and so Windows mandatory locking blocks cleanly instead of failing).
+pub(crate) fn read_to_string_locked(path: &Path) -> std::io::Result<String> {
+    let file = std::fs::File::open(path)?;
+    file.lock_shared()?;
+    let mut guard = SharedUnlock { file: &file, locked: true };
+    let mut text = String::new();
+    let read_res = guard.file.read_to_string(&mut text);
+    guard.locked = false;
+    let unlock_res = file.unlock();
+    read_res?;
+    unlock_res?;
+    Ok(text)
+}
+
+/// Stream a JSONL file through `f` under a shared file lock, releasing the lock
+/// as soon as reading finishes (and via `Drop` on panic).
+pub(crate) fn with_shared_reader<T>(
+    path: &Path,
+    f: impl FnOnce(std::io::BufReader<&std::fs::File>) -> crate::Result<T>,
+) -> crate::Result<T> {
+    let file = std::fs::File::open(path)
+        .map_err(|e| Error::Io(format!("Failed to open {}: {e}", path.display())))?;
+    file.lock_shared()
+        .map_err(|e| Error::Io(format!("Failed to lock {}: {e}", path.display())))?;
+    let mut guard = SharedUnlock { file: &file, locked: true };
+    let res = f(std::io::BufReader::new(guard.file));
+    guard.locked = false;
+    let unlock_res = file.unlock();
+    match (res, unlock_res) {
+        (Ok(val), Ok(())) => Ok(val),
+        (Ok(_), Err(unlock_err)) => Err(Error::Io(format!(
+            "Failed to unlock {}: {unlock_err}",
+            path.display()
+        ))),
+        (Err(err), Ok(())) => Err(err),
+        (Err(err), Err(unlock_err)) => Err(Error::Io(format!(
+            "{err}. Unlocking {} also failed: {unlock_err}",
+            path.display()
+        ))),
+    }
+}
+
+/// A file that can be locked exclusively, inspect its end, and be cut back to
+/// an earlier length, so concurrent writers are serialized, a missing trailing
+/// newline is repaired before appending, and a failed append removes only the
+/// separator and partial line it wrote.
 trait TruncatableWrite: Write {
+    fn lock_exclusive(&self) -> std::io::Result<()>;
+    fn unlock_exclusive(&self) -> std::io::Result<()>;
     fn current_len(&self) -> std::io::Result<u64>;
     fn byte_at(&mut self, offset: u64) -> std::io::Result<u8>;
     fn truncate_to(&mut self, len: u64) -> std::io::Result<()>;
 }
 
 impl TruncatableWrite for std::fs::File {
+    fn lock_exclusive(&self) -> std::io::Result<()> {
+        self.lock()
+    }
+
+    fn unlock_exclusive(&self) -> std::io::Result<()> {
+        self.unlock()
+    }
+
     fn current_len(&self) -> std::io::Result<u64> {
         Ok(self.metadata()?.len())
     }
@@ -150,10 +218,37 @@ impl TruncatableWrite for std::fs::File {
     }
 }
 
-/// Append one record as a single line. If a non-empty file does not end with
-/// `\n`, a separating `\n` is prepended in the same write. If the write fails,
-/// the file is cut back to its length before the write so neither the separator
-/// nor a partial line is left behind.
+struct ExclusiveLockGuard<'a, W: TruncatableWrite> {
+    file: &'a mut W,
+    locked: bool,
+}
+
+impl<'a, W: TruncatableWrite> ExclusiveLockGuard<'a, W> {
+    fn acquire(file: &'a mut W) -> std::io::Result<Self> {
+        file.lock_exclusive()?;
+        Ok(Self { file, locked: true })
+    }
+
+    fn release(mut self) -> std::io::Result<()> {
+        self.locked = false;
+        self.file.unlock_exclusive()
+    }
+}
+
+impl<W: TruncatableWrite> Drop for ExclusiveLockGuard<'_, W> {
+    fn drop(&mut self) {
+        if self.locked {
+            let _ = self.file.unlock_exclusive();
+        }
+    }
+}
+
+/// Append one record as a single line under an exclusive file lock. If a
+/// non-empty file does not end with `\n`, a separating `\n` is prepended in the
+/// same write. If the write fails, the file is cut back to its length before
+/// the write so neither the separator nor a partial line is left behind; because
+/// the lock covers length inspection, write, flush, and rollback, another
+/// concurrent writer cannot interleave or have its committed record truncated.
 fn append_jsonl_line(
     file: &mut impl TruncatableWrite,
     path: &Path,
@@ -161,31 +256,50 @@ fn append_jsonl_line(
 ) -> Result<(), String> {
     let json = serde_json::to_string(value)
         .map_err(|e| format!("Failed to serialize JSON record for {}: {e}", path.display()))?;
-    let len_before = file
-        .current_len()
-        .map_err(|e| format!("Failed to read the length of {}: {e}", path.display()))?;
-    let needs_leading_newline = len_before > 0
-        && file
-            .byte_at(len_before - 1)
-            .map_err(|e| format!("Failed to inspect the end of {}: {e}", path.display()))?
-            != b'\n';
-    let mut line = String::with_capacity(json.len() + 1 + usize::from(needs_leading_newline));
-    if needs_leading_newline {
+    let guard = ExclusiveLockGuard::acquire(file)
+        .map_err(|e| format!("Failed to lock {}: {e}", path.display()))?;
+
+    let op_res = (|| -> Result<(), String> {
+        let len_before = guard
+            .file
+            .current_len()
+            .map_err(|e| format!("Failed to read the length of {}: {e}", path.display()))?;
+        let needs_leading_newline = len_before > 0
+            && guard
+                .file
+                .byte_at(len_before - 1)
+                .map_err(|e| format!("Failed to inspect the end of {}: {e}", path.display()))?
+                != b'\n';
+        let mut line = String::with_capacity(json.len() + 1 + usize::from(needs_leading_newline));
+        if needs_leading_newline {
+            line.push('\n');
+        }
+        line.push_str(&json);
         line.push('\n');
-    }
-    line.push_str(&json);
-    line.push('\n');
-    let Err(write_err) = file.write_all(line.as_bytes()).and_then(|()| file.flush()) else {
-        return Ok(());
-    };
-    match file.truncate_to(len_before) {
-        Ok(()) => Err(format!("Failed to write {}: {write_err}", path.display())),
-        Err(truncate_err) => Err(format!(
-            "Failed to write {}: {write_err}. Removing the partially written line also failed \
-             ({truncate_err}), so the file's last line may be incomplete and should be removed \
-             before reading it again",
-            path.display()
-        )),
+        let Err(write_err) = guard.file.write_all(line.as_bytes()).and_then(|()| guard.file.flush())
+        else {
+            return Ok(());
+        };
+        match guard.file.truncate_to(len_before) {
+            Ok(()) => Err(format!("Failed to write {}: {write_err}", path.display())),
+            Err(truncate_err) => Err(format!(
+                "Failed to write {}: {write_err}. Removing the partially written line also failed \
+                 ({truncate_err}), so the file's last line may be incomplete and should be removed \
+                 before reading it again",
+                path.display()
+            )),
+        }
+    })();
+
+    match (op_res, guard.release()) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Ok(()), Err(unlock_err)) => {
+            Err(format!("Failed to unlock {}: {unlock_err}", path.display()))
+        }
+        (Err(op_err), Ok(())) => Err(op_err),
+        (Err(op_err), Err(unlock_err)) => {
+            Err(format!("{op_err}. Unlocking {} also failed: {unlock_err}", path.display()))
+        }
     }
 }
 
@@ -195,20 +309,31 @@ mod tests {
 
     #[test]
     fn test_append_jsonl_line_removes_partial_line_on_write_error() {
-        /// In-memory file that accepts `write_budget` bytes, then fails.
+        /// In-memory file that accepts `write_budget` bytes, then fails, and
+        /// verifies exclusive locking wraps every length/read/write/rollback op.
         struct FakeFile {
             data: Vec<u8>,
             write_budget: usize,
+            fail_lock: bool,
+            fail_unlock: bool,
             fail_flush: bool,
             fail_truncate: bool,
+            locked: std::cell::Cell<bool>,
+            lock_count: std::cell::Cell<usize>,
+            unlock_count: std::cell::Cell<usize>,
         }
         impl FakeFile {
             fn with_data(data: &[u8], write_budget: usize) -> Self {
                 Self {
                     data: data.to_vec(),
                     write_budget,
+                    fail_lock: false,
+                    fail_unlock: false,
                     fail_flush: false,
                     fail_truncate: false,
+                    locked: std::cell::Cell::new(false),
+                    lock_count: std::cell::Cell::new(0),
+                    unlock_count: std::cell::Cell::new(0),
                 }
             }
             fn new(write_budget: usize) -> Self {
@@ -217,6 +342,7 @@ mod tests {
         }
         impl Write for FakeFile {
             fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                assert!(self.locked.get(), "write must happen while locked");
                 if self.write_budget == 0 {
                     return Err(std::io::Error::other("disk full"));
                 }
@@ -226,6 +352,7 @@ mod tests {
                 Ok(n)
             }
             fn flush(&mut self) -> std::io::Result<()> {
+                assert!(self.locked.get(), "flush must happen while locked");
                 if self.fail_flush {
                     return Err(std::io::Error::other("flush failed"));
                 }
@@ -233,16 +360,37 @@ mod tests {
             }
         }
         impl TruncatableWrite for FakeFile {
+            fn lock_exclusive(&self) -> std::io::Result<()> {
+                assert!(!self.locked.get(), "lock acquired twice");
+                if self.fail_lock {
+                    return Err(std::io::Error::other("lock failed"));
+                }
+                self.locked.set(true);
+                self.lock_count.set(self.lock_count.get() + 1);
+                Ok(())
+            }
+            fn unlock_exclusive(&self) -> std::io::Result<()> {
+                assert!(self.locked.get(), "unlock without lock");
+                self.locked.set(false);
+                self.unlock_count.set(self.unlock_count.get() + 1);
+                if self.fail_unlock {
+                    return Err(std::io::Error::other("unlock failed"));
+                }
+                Ok(())
+            }
             fn current_len(&self) -> std::io::Result<u64> {
+                assert!(self.locked.get(), "current_len must happen while locked");
                 Ok(self.data.len() as u64)
             }
             fn byte_at(&mut self, offset: u64) -> std::io::Result<u8> {
+                assert!(self.locked.get(), "byte_at must happen while locked");
                 self.data
                     .get(offset as usize)
                     .copied()
                     .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "eof"))
             }
             fn truncate_to(&mut self, len: u64) -> std::io::Result<()> {
+                assert!(self.locked.get(), "truncate_to must happen while locked");
                 if self.fail_truncate {
                     return Err(std::io::Error::other("truncate failed"));
                 }
@@ -255,43 +403,71 @@ mod tests {
         let path = Path::new("judgements.jsonl");
         let old = "{\"old\":1}\n";
 
-        // Success appends the full line.
+        // Success appends the full line and releases the lock.
         let mut file = FakeFile::new(usize::MAX);
         append_jsonl_line(&mut file, path, &val).unwrap();
+        assert!(!file.locked.get());
+        assert_eq!((file.lock_count.get(), file.unlock_count.get()), (1, 1));
         assert_eq!(String::from_utf8(file.data).unwrap(), format!("{old}{{\"ok\":true}}\n"));
 
-        // A write that fails partway leaves the file exactly as it was.
+        // A write that fails partway rolls back while locked and then unlocks.
         let mut file = FakeFile::new(4);
         let err = append_jsonl_line(&mut file, path, &val).unwrap_err();
+        assert!(!file.locked.get());
+        assert_eq!((file.lock_count.get(), file.unlock_count.get()), (1, 1));
         assert!(err.contains("judgements.jsonl") && err.contains("disk full"), "{err}");
         assert!(!err.contains("may be incomplete"), "{err}");
         assert_eq!(String::from_utf8(file.data).unwrap(), old);
 
-        // A failed flush after a full write also removes the line.
+        // A failed flush after a full write also removes the line and unlocks.
         let mut file = FakeFile::new(usize::MAX);
         file.fail_flush = true;
         let err = append_jsonl_line(&mut file, path, &val).unwrap_err();
+        assert!(!file.locked.get());
         assert!(err.contains("judgements.jsonl") && err.contains("flush failed"), "{err}");
         assert_eq!(String::from_utf8(file.data).unwrap(), old);
 
-        // If removing the partial line fails too, the error says so.
+        // If removing the partial line fails too, the error says so and still unlocks.
         let mut file = FakeFile::new(4);
         file.fail_truncate = true;
         let err = append_jsonl_line(&mut file, path, &val).unwrap_err();
+        assert!(!file.locked.get());
         assert!(err.contains("disk full") && err.contains("truncate failed"), "{err}");
         assert!(err.contains("may be incomplete"), "{err}");
         assert_eq!(String::from_utf8(file.data).unwrap(), format!("{old}{{\"ok"));
+
+        // Lock failure aborts before touching the file.
+        let mut file = FakeFile::new(usize::MAX);
+        file.fail_lock = true;
+        let err = append_jsonl_line(&mut file, path, &val).unwrap_err();
+        assert!(err.contains("Failed to lock") && err.contains("lock failed"), "{err}");
+        assert_eq!((file.lock_count.get(), file.unlock_count.get()), (0, 0));
+        assert_eq!(String::from_utf8(file.data).unwrap(), old);
+
+        // Unlock failure is surfaced after both successful and failed writes.
+        let mut file = FakeFile::new(usize::MAX);
+        file.fail_unlock = true;
+        let err = append_jsonl_line(&mut file, path, &val).unwrap_err();
+        assert!(err.contains("Failed to unlock") && err.contains("unlock failed"), "{err}");
+
+        let mut file = FakeFile::new(4);
+        file.fail_unlock = true;
+        let err = append_jsonl_line(&mut file, path, &val).unwrap_err();
+        assert!(err.contains("disk full") && err.contains("unlock failed"), "{err}");
+        assert_eq!(String::from_utf8(file.data).unwrap(), old);
 
         // Unterminated input: a write that fails after the separator rolls back
         // the separator too, and a subsequent retry still prepends it cleanly.
         let unterminated = "{\"old\":1}";
         let mut file = FakeFile::with_data(unterminated.as_bytes(), 1);
         let err = append_jsonl_line(&mut file, path, &val).unwrap_err();
+        assert!(!file.locked.get());
         assert!(err.contains("disk full"), "{err}");
         assert_eq!(String::from_utf8(file.data.clone()).unwrap(), unterminated);
 
         file.write_budget = usize::MAX;
         append_jsonl_line(&mut file, path, &val).unwrap();
+        assert!(!file.locked.get());
         assert_eq!(String::from_utf8(file.data).unwrap(), format!("{unterminated}\n{{\"ok\":true}}\n"));
     }
 
@@ -486,5 +662,120 @@ mod tests {
                 && combined.to_string().contains("Removing the empty"),
             "{combined}"
         );
+    }
+
+    #[test]
+    fn test_jsonl_writer_lock_serializes_concurrent_writers_and_rollback() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shared.jsonl");
+
+        // Part 1: A concurrent writer must wait while another writer is mid-write
+        // and rolling back, so rollback never truncates the other writer's record.
+        std::fs::write(&path, "{\"init\":0}\n").unwrap();
+        let mut w1 = JsonlWriter::open(path.clone()).unwrap();
+        w1.file.lock().unwrap();
+        let len_before = w1.file.current_len().unwrap();
+        w1.file.write_all(b"{\"partial\"").unwrap();
+
+        let started = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        let started_t = started.clone();
+        let finished_t = finished.clone();
+        let path_t = path.clone();
+        let handle = std::thread::spawn(move || {
+            let mut w2 = JsonlWriter::open(path_t).unwrap();
+            started_t.store(true, Ordering::Release);
+            w2.append(&serde_json::json!({"from": "w2"})).unwrap();
+            finished_t.store(true, Ordering::Release);
+        });
+
+        while !started.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(
+            !finished.load(Ordering::Acquire),
+            "second writer must block until first writer finishes rollback and unlocks"
+        );
+
+        // Roll back the simulated partial write and release the lock.
+        w1.file.truncate_to(len_before).unwrap();
+        w1.file.unlock().unwrap();
+        handle.join().unwrap();
+
+        assert_eq!(
+            read_to_string_locked(&path).unwrap(),
+            "{\"init\":0}\n{\"from\":\"w2\"}\n"
+        );
+
+        // Part 2: Many concurrent writers appending large records to an initially
+        // unterminated file, alongside concurrent locked readers, must produce
+        // zero corrupted lines, zero duplicate separators, and zero lost records.
+        let multi_path = dir.path().join("concurrent.jsonl");
+        std::fs::write(&multi_path, "{\"seed\":0}").unwrap();
+        let num_writers = 6usize;
+        let records_per_writer = 25usize;
+        let payload = "x".repeat(4096);
+        let barrier = Arc::new(Barrier::new(num_writers + 2));
+
+        let mut threads = Vec::new();
+        for w in 0..num_writers {
+            let b = barrier.clone();
+            let p = multi_path.clone();
+            let pad = payload.clone();
+            threads.push(std::thread::spawn(move || {
+                let mut writer = JsonlWriter::open(p).unwrap();
+                b.wait();
+                for seq in 0..records_per_writer {
+                    writer
+                        .append(&serde_json::json!({"w": w, "seq": seq, "pad": pad}))
+                        .unwrap();
+                }
+            }));
+        }
+        let done_writing = Arc::new(AtomicBool::new(false));
+        let mut reader_threads = Vec::new();
+        for _ in 0..2 {
+            let b = barrier.clone();
+            let p = multi_path.clone();
+            let done = done_writing.clone();
+            reader_threads.push(std::thread::spawn(move || {
+                b.wait();
+                while !done.load(Ordering::Acquire) {
+                    let contents = read_to_string_locked(&p).unwrap();
+                    for line in contents.lines() {
+                        assert!(!line.is_empty(), "unexpected blank line");
+                        let _: serde_json::Value = serde_json::from_str(line)
+                            .expect("locked reader must never observe a partial line");
+                    }
+                }
+            }));
+        }
+
+        for t in threads {
+            t.join().unwrap();
+        }
+        done_writing.store(true, Ordering::Release);
+        for r in reader_threads {
+            r.join().unwrap();
+        }
+
+        let final_contents = read_to_string_locked(&multi_path).unwrap();
+        let lines: Vec<&str> = final_contents.lines().collect();
+        assert_eq!(lines.len(), 1 + num_writers * records_per_writer);
+        let mut seen = std::collections::HashSet::new();
+        for (idx, line) in lines.iter().enumerate() {
+            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            if idx == 0 {
+                assert_eq!(v["seed"], 0);
+            } else {
+                let key = (v["w"].as_u64().unwrap(), v["seq"].as_u64().unwrap());
+                assert!(seen.insert(key), "duplicate record {key:?}");
+            }
+        }
+        assert_eq!(seen.len(), num_writers * records_per_writer);
     }
 }
